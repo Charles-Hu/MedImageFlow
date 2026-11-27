@@ -31,10 +31,13 @@ class _RecordedAffine:
                 draws.append(value)
                 return value
 
+            def random(self, size):
+                return rng.random(size)
+
         return self.transform.sample_matrix(spatial_dims, Record())
 
 
-def _sitk_pull(sitk, pivot, angles, zoom, shift):
+def _sitk_pull(sitk, pivot, angles, zoom, shift, flipped_axes):
     """Construct the forward transform from parameters, then ask ITK to invert it."""
     ndim = len(pivot)
     if ndim == 2:
@@ -48,12 +51,14 @@ def _sitk_pull(sitk, pivot, angles, zoom, shift):
     scale = sitk.ScaleTransform(ndim, [zoom] * ndim)
     scale.SetCenter(pivot)
     translation = sitk.TranslationTransform(ndim, shift)
-    forward = sitk.CompositeTransform([translation, scale, rotation])
+    reflection = sitk.ScaleTransform(ndim, [-1.0 if flip else 1.0 for flip in flipped_axes])
+    reflection.SetCenter(pivot)
+    forward = sitk.CompositeTransform([translation, scale, rotation, reflection])
     return forward.GetInverse()
 
 
 @pytest.mark.parametrize("mode", ["volume_first", "patch_grid"])
-@pytest.mark.parametrize("operation", ["rotation", "translation", "scale", "combined"])
+@pytest.mark.parametrize("operation", ["rotation", "translation", "scale", "flip", "combined"])
 @pytest.mark.parametrize(
     ("shape", "size", "center"),
     [((28, 35), (6, 7), (10, 19)), ((28, 31, 36), (6, 7, 8), (10, 17, 21))],
@@ -72,11 +77,13 @@ def test_affine_matches_simpleitk_pixels_labels_and_landmarks(
     np.save(image_path, texture)
     np.save(label_path, classes)
     angles = 28 if ndim == 2 else (26, 19, 31)
+    flips = (1, 0, 1)[:ndim] if operation in ("flip", "combined") else (0,) * ndim
     transform = _RecordedAffine(
         AffinePatchTransform(
             rotation_degrees=angles if operation in ("rotation", "combined") else 0,
             translation=(2.25, 1.75, 2.5)[:ndim] if operation in ("translation", "combined") else 0,
             scale_range=(1.2, 1.4) if operation in ("scale", "combined") else (1, 1),
+            flip_probability=flips,
         )
     )
     sample = Sample({"image": image_path, "label": label_path})
@@ -97,7 +104,7 @@ def test_affine_matches_simpleitk_pixels_labels_and_landmarks(
     assert bool(np.any(angles)) == (operation in ("rotation", "combined"))
     assert bool(np.any(shift)) == (operation in ("translation", "combined"))
     assert bool(zoom != 1) == (operation in ("scale", "combined"))
-    pull = _sitk_pull(sitk, pivot.astype(float).tolist(), *transform.draws)
+    pull = _sitk_pull(sitk, pivot.astype(float).tolist(), *transform.draws, flips)
     start = np.asarray(center) - np.asarray(size) // 2
     for key, source, interpolation in [
         ("image", texture, sitk.sitkLinear),

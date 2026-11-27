@@ -74,9 +74,12 @@ Processing order in `PatchDataset` is:
 3. Apply shared whole-image transform.
 4. Apply image field transforms.
 5. With `spatial_mode="volume_first"`, apply the configured spatial transform
-   to the selected volumes and center mask, then select a center and crop.
+   to the selected volumes and center mask, apply intensity effects to the
+   named image fields, then select a center and crop.
    With `spatial_mode="patch_grid"`, select the center in the input first and
    sample the transformed output patch directly from the selected volumes.
+   Include any blur context for the intensity fields, apply the same effects,
+   and trim the context before returning the patch.
 6. Apply shared patch transform.
 7. Apply patch field transforms.
 

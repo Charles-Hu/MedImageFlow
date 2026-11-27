@@ -8,8 +8,11 @@ or currently unresolved.
   `validate_geometry=True` to verify source grids when all selected readers
   supply geometry. Spatial transforms remain responsible for preserving alignment.
 - `PatchDataset` reads complete images in both spatial modes. In `patch_grid`
-  mode the interpolation grid is limited to the output patch. Storage-level lazy patch
-  I/O and caching are not implemented.
+  mode, Gaussian blur adds a margin of about four standard deviations to each
+  side of the patch. A large kernel or patch can approach full-volume cost.
+  With crop-only statistical padding (for example `median`), an out-of-bounds
+  intensity patch can require the whole field. Storage-level lazy patch I/O
+  and caching are not implemented.
 - `PatchDataset` returns one patch per sample access. It does not yet expand one
   source image into multiple patches inside the dataset length.
 - `RandomPatchSampler(seed=None)` draws new random centers on each access. A

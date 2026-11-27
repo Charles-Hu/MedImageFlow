@@ -37,11 +37,24 @@ def test_random_affine_reverses_forward_transform(ndim):
         {"scale_range": (1, np.inf)},
         {"rotation_degrees": [10, 20]},
         {"translation": np.nan},
+        {"flip_probability": -0.1},
+        {"flip_probability": (0.5, 1.01)},
+        {"flip_probability": (0.5, np.nan)},
+        {"flip_probability": (0.5, 0.5, 0.5)},
     ],
 )
 def test_invalid_affine_limits(kwargs):
     with pytest.raises(ValueError):
         AffinePatchTransform(**kwargs).sample_matrix(2, np.random.default_rng(0))
+
+
+def test_flip_probability_draws_independently_per_spatial_axis():
+    pytest.importorskip("scipy")
+    rng = np.random.default_rng(17)
+    transform = AffinePatchTransform(flip_probability=(0.25, 0.75, 0))
+    signs = np.array([transform.sample_matrix(3, rng).diagonal()[:3] < 0 for _ in range(512)])
+    np.testing.assert_allclose(signs.mean(axis=0), [0.25, 0.75, 0], atol=0.06)
+    assert abs(np.mean(signs[:, 0] & signs[:, 1]) - 0.25 * 0.75) < 0.04
 
 
 def test_builtin_matrix_reports_missing_scipy(monkeypatch):

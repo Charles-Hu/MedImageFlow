@@ -9,6 +9,7 @@ from medimageflow.data.dataset import (
     Sample,
     SampleSource,
 )
+from medimageflow.data.intensity import IntensityAugmentation
 from medimageflow.data.loader import TimedDataLoader, create_dataloader
 from medimageflow.data.patch import GridPatchSampler, RandomPatchSampler
 from medimageflow.data.readers import (
@@ -38,6 +39,7 @@ __all__ = [
     "MedicalImageDataset",
     "MappingSampleSource",
     "ImageReader",
+    "IntensityAugmentation",
     "NiftiReader",
     "NumpyReader",
     "PatchDataset",

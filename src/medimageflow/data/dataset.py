@@ -14,6 +14,7 @@ from typing import Any, Protocol, Union
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+from medimageflow.data.intensity import IntensityAugmentation, IntensityPlan
 from medimageflow.data.patch import (
     PatchSampler,
     extract_centered_patch,
@@ -21,9 +22,10 @@ from medimageflow.data.patch import (
     get_spatial_shape,
     patch_start,
     resolve_patch_size,
+    spatial_axes,
 )
 from medimageflow.data.readers import ImageReader, ReaderRegistry
-from medimageflow.data.spatial import SpatialTransform, resample_spatial
+from medimageflow.data.spatial import SpatialTransform, resample_spatial, validate_affine_padding
 
 SampleDict = dict[str, Any]
 Transform = Callable[[SampleDict], SampleDict]
@@ -39,6 +41,53 @@ def _translation(offset: ArrayLike) -> NDArray[np.float64]:
     matrix = np.eye(vector.size + 1)
     matrix[:-1, -1] = vector
     return matrix
+
+
+@dataclass(frozen=True)
+class _AxisRegion:
+    """A contiguous input interval with halo and the patch entries it supplies."""
+
+    start: int
+    stop: int
+    patch_indices: NDArray[np.intp]
+    input_indices: NDArray[np.intp]
+
+
+def _intensity_regions(
+    start: int, size: int, bound: int, halo: int, padding: str
+) -> list[_AxisRegion]:
+    """Localize a padded patch axis to the finite, pre-padding output grid."""
+    if bound <= 0:
+        raise ValueError("Intensity augmentation requires nonempty spatial axes")
+    positions = np.arange(size, dtype=np.intp)
+    coordinates = start + positions
+    if start < 0 or start + size > bound:
+        if padding == "constant":
+            inside = (coordinates >= 0) & (coordinates < bound)
+            coordinates, positions = coordinates[inside], positions[inside]
+        elif padding == "edge" or (padding == "reflect" and bound == 1):
+            coordinates = np.clip(coordinates, 0, bound - 1)
+        elif padding == "wrap":
+            coordinates %= bound
+        elif padding in ("reflect", "symmetric"):
+            period = 2 * (bound - 1) if padding == "reflect" else 2 * bound
+            phase = coordinates % period
+            coordinates = np.minimum(phase, period - int(padding == "symmetric") - phase)
+    if not len(coordinates):
+        return []
+    # Wrapping can join disjoint ends of a very long axis. Avoid interpolating
+    # the gap when neither end's Gaussian support needs its interior.
+    unique = np.unique(coordinates)
+    gaps = np.flatnonzero(np.diff(unique) > 2 * halo + 1) + 1
+    regions = []
+    for run in np.split(unique, gaps):
+        first = int(run[0])
+        last = int(run[-1])
+        lo = max(first - halo, 0)
+        hi = min(last + halo + 1, bound)
+        selected = (coordinates >= first) & (coordinates <= last)
+        regions.append(_AxisRegion(lo, hi, positions[selected], coordinates[selected] - lo))
+    return regions
 
 
 class _DefaultMask(Enum):
@@ -385,8 +434,8 @@ class PatchDataset(MedicalImageDataset):
     """Synchronously crop any number of aligned 2D or 3D arrays.
 
     Processing order is full image read -> feature transforms -> shared image
-    transform -> per-field image transforms -> spatial augmentation and patch
-    extraction -> shared patch transform -> per-field patch transforms.
+    transform -> per-field image transforms -> spatial and intensity augmentation
+    with patch extraction -> shared patch transform -> per-field patch transforms.
     """
 
     _patch_output_keys = frozenset({"patch_center", "patch_location", "image_index"})
@@ -416,6 +465,9 @@ class PatchDataset(MedicalImageDataset):
         spatial_transform: SpatialTransform | None = None,
         interpolation: str | Mapping[str, str] = "linear",
         spatial_seed: int | None = None,
+        intensity_augmentation: IntensityAugmentation | None = None,
+        intensity_keys: Sequence[str] | None = None,
+        intensity_seed: int | None = None,
         timing: bool = False,
     ) -> None:
         """Initialize a synchronized multimodal patch dataset.
@@ -448,6 +500,11 @@ class PatchDataset(MedicalImageDataset):
                 per-field mapping. Labels and ROI masks default to nearest.
             spatial_seed: Fixed seed combined with the sample index, independent
                 of worker order. None draws fresh randomness on each access.
+            intensity_augmentation: Apply sampled intensity operations after
+                spatial resampling and before patch-level hooks.
+            intensity_keys: Named intensity images to augment. Required when
+                intensity augmentation is enabled. Must be included in patch_keys.
+            intensity_seed: Fixed seed for per-case, per-field intensity draws.
             timing: Whether to collect per-sample stage timings.
 
         Raises:
@@ -497,6 +554,26 @@ class PatchDataset(MedicalImageDataset):
             dict(interpolation) if isinstance(interpolation, Mapping) else interpolation
         )
         self.spatial_seed = spatial_seed
+        if intensity_augmentation is not None:
+            if not intensity_keys or isinstance(intensity_keys, str):
+                raise ValueError("intensity_keys must explicitly name the intensity image fields")
+            if any(not isinstance(key, str) or not key for key in intensity_keys):
+                raise ValueError("intensity_keys must contain nonempty field names")
+            if len(set(intensity_keys)) != len(intensity_keys):
+                raise ValueError("intensity_keys contains duplicate field names")
+            if any(key in ("label", "roi", self.center_mask_key) for key in intensity_keys):
+                raise ValueError("intensity_keys must not include a label or center mask")
+        elif intensity_keys is not None or intensity_seed is not None:
+            raise ValueError("intensity_keys and intensity_seed require intensity_augmentation")
+        if intensity_seed is not None and (
+            not isinstance(intensity_seed, (int, np.integer))
+            or isinstance(intensity_seed, bool)
+            or intensity_seed < 0
+        ):
+            raise ValueError("intensity_seed must be a nonnegative integer or None")
+        self.intensity_augmentation = intensity_augmentation
+        self.intensity_keys = tuple(intensity_keys or ())
+        self.intensity_seed = intensity_seed
         if spatial_mode == "patch_grid" or spatial_transform is not None:
             self._patch_output_keys = self._patch_output_keys | {"patch_to_source_affine"}
             self._reserved_keys = self._reserved_keys | {"patch_to_source_affine"}
@@ -658,21 +735,141 @@ class PatchDataset(MedicalImageDataset):
     ) -> SampleDict:
         arrays: SampleDict = {}
         for key in keys:
-            discrete = key in ("label", "roi", self.center_mask_key)
-            if isinstance(self.interpolation, Mapping):
-                method = self.interpolation.get(key, "nearest" if discrete else "linear")
-            else:
-                method = "nearest" if discrete else self.interpolation
             arrays[key] = resample_spatial(
                 np.asarray(item[key]),
                 shape,
                 matrix,
                 channel_axis=self._axis_for(key),
-                interpolation=method,
+                interpolation=self._interpolation_for(key),
                 padding_mode=self._setting_for(key, self.padding_mode, "constant"),
                 padding_value=self._setting_for(key, self.padding_value, 0),
             )
         return arrays
+
+    def _interpolation_for(self, key: str) -> str:
+        discrete = key in ("label", "roi", self.center_mask_key)
+        if isinstance(self.interpolation, Mapping):
+            return self.interpolation.get(key, "nearest" if discrete else "linear")
+        return "nearest" if discrete else self.interpolation
+
+    def _intensity_plans(
+        self, index: int, patch_keys: tuple[str, ...]
+    ) -> dict[str, IntensityPlan]:
+        if self.intensity_augmentation is None:
+            return {}
+        missing = set(self.intensity_keys).difference(patch_keys)
+        if missing:
+            raise ValueError(f"intensity_keys must be included in patch_keys: {sorted(missing)}")
+        plans = {}
+        for key in self.intensity_keys:
+            seed = None
+            if self.intensity_seed is not None:
+                # The UTF-8 field name gives each modality its own stream,
+                # independent of field order, worker and the spatial RNG.
+                seed = np.random.SeedSequence(
+                    [self.intensity_seed, index], spawn_key=(2, *key.encode("utf-8"))
+                )
+            plan = self.intensity_augmentation.sample(
+                self.spatial_dims, np.random.default_rng(seed)
+            )
+            if not plan.is_identity:
+                plans[key] = plan
+        return plans
+
+    def _intensity_patch(
+        self,
+        key: str,
+        array: NDArray[Any],
+        plan: IntensityPlan,
+        shape: tuple[int, ...],
+        location: tuple[int, ...],
+        size: tuple[int, ...],
+        patch_affine: NDArray[np.float64] | None,
+    ) -> NDArray[Any]:
+        """Filter only the image regions needed to reconstruct the padded core."""
+        axes = spatial_axes(array, self.spatial_dims, self._axis_for(key))
+        spatial_range = tuple(range(self.spatial_dims))
+        source = np.moveaxis(array, axes, spatial_range)
+        padding = self._setting_for(key, self.padding_mode, "constant")
+        fill = self._setting_for(key, self.padding_value, 0)
+        channel_axis = -1 if source.ndim != self.spatial_dims else None
+        interpolation = self._interpolation_for(key)
+        if patch_affine is not None:
+            validate_affine_padding(padding)
+        if patch_affine is not None and not np.array_equal(patch_affine, _translation(location)):
+            # A rotated/shifted patch grid can see real tissue beyond the nominal
+            # output canvas. Pull its entire halo using the same source boundary
+            # rule as the labels, then trim to the requested patch.
+            halo = np.asarray(plan.halo)
+            origin = tuple(start - radius for start, radius in zip(location, plan.halo))
+            expanded = tuple(length + 2 * radius for length, radius in zip(size, plan.halo))
+            block = resample_spatial(
+                source, expanded, patch_affine @ _translation(-halo),
+                channel_axis=channel_axis, interpolation=interpolation,
+                padding_mode=padding, padding_value=fill,
+            )
+            augmented = plan.apply(
+                block, channel_axis=channel_axis,
+                origin=origin, full_shape=shape,
+            )
+            core = tuple(slice(radius, radius + length) for radius, length in zip(plan.halo, size))
+            return np.moveaxis(augmented[core].copy(), spatial_range, axes)
+
+        # Without a spatial warp the reference is the finite original volume:
+        # filter up to its real edges, then extend the filtered result for the crop.
+        crosses_edge = any(
+            start < 0 or start + length > bound
+            for start, length, bound in zip(location, size, shape)
+        )
+        if crosses_edge and padding not in {"constant", "edge", "reflect", "symmetric", "wrap"}:
+            # Statistical padding such as "median" needs the complete filtered
+            # axis. Preserve the configured NumPy semantics for this field.
+            augmented = plan.apply(
+                array, channel_axis=self._axis_for(key),
+                origin=(0,) * self.spatial_dims, full_shape=shape,
+            )
+            center = tuple(start + length // 2 for start, length in zip(location, size))
+            return extract_centered_patch(
+                augmented, center, size, spatial_dims=self.spatial_dims,
+                channel_axis=self._axis_for(key), padding_mode=padding, padding_value=fill,
+            )
+        regions = [
+            _intensity_regions(start, length, bound, radius, padding)
+            for start, length, bound, radius in zip(location, size, shape, plan.halo)
+        ]
+        dtype = source.dtype
+        if patch_affine is not None and interpolation == "linear":
+            dtype = np.result_type(dtype, np.float32)
+        output_shape = (*size, *source.shape[self.spatial_dims:])
+        output = np.empty(output_shape, dtype=plan.output_dtype(dtype))
+        if padding == "constant" and crosses_edge:
+            output.fill(fill)
+        for tile in product(*regions):
+            origin = tuple(region.start for region in tile)
+            if patch_affine is None:
+                region_slices = tuple(slice(region.start, region.stop) for region in tile)
+                block = source[region_slices]
+            else:
+                # patch_affine accepts patch-local indices. The halo can start
+                # before that origin or on the opposite edge for wrapped padding.
+                offset = np.asarray(origin) - location
+                block = resample_spatial(
+                    source,
+                    tuple(region.stop - region.start for region in tile),
+                    patch_affine @ _translation(offset),
+                    channel_axis=channel_axis,
+                    interpolation=interpolation,
+                    padding_mode=padding,
+                    padding_value=fill,
+                )
+            augmented = plan.apply(
+                block, channel_axis=channel_axis,
+                origin=origin, full_shape=shape,
+            )
+            patch_indices = np.ix_(*(region.patch_indices for region in tile))
+            source_indices = np.ix_(*(region.input_indices for region in tile))
+            output[patch_indices] = augmented[source_indices]
+        return np.moveaxis(output, spatial_range, axes)
 
     def _get_item(self, index: int) -> SampleDict:
         """Sample one aligned patch; all affine coordinates use voxel indices."""
@@ -683,6 +880,10 @@ class PatchDataset(MedicalImageDataset):
         timing = item.pop(TIMING_KEY, None)
         extraction_started = perf_counter() if timing is not None else 0.0
         patch_keys, shape = self._patch_fields(item)
+        plans = self._intensity_plans(index, patch_keys)
+        for key in plans:
+            if np.asarray(item[key]).dtype.kind not in "uif":
+                raise ValueError(f"Intensity field {key!r} must contain real numeric image data")
         mask_key = self.center_mask_key
         if self._require_mask and mask_key not in item:
             raise KeyError(f"Required center mask {mask_key!r} is missing")
@@ -711,18 +912,32 @@ class PatchDataset(MedicalImageDataset):
             if center_mask is not None and mask_key is not None:
                 center_mask = item[mask_key]
             volume_time = perf_counter() - volume_started if timing is not None else 0.0
+        if self.spatial_mode == "volume_first" and plans:
+            intensity_started = perf_counter() if timing is not None else 0.0
+            for key, plan in plans.items():
+                item[key] = plan.apply(
+                    np.asarray(item[key]),
+                    channel_axis=self._axis_for(key), origin=(0,) * self.spatial_dims,
+                    full_shape=shape,
+                )
+            if timing is not None:
+                volume_time += perf_counter() - intensity_started
         center = self._select_center(shape, center_mask, index)
         patch_size = resolve_patch_size(self.sampler.patch_size, shape)
         location = patch_start(center, patch_size)
         output = dict(item)
+        patch_affine = None
+        crop_keys = patch_keys
+        if self.spatial_mode == "patch_grid" and plans:
+            crop_keys = tuple(key for key in patch_keys if key not in plans)
         if self.spatial_mode == "patch_grid" and self.spatial_transform is not None:
             anchor = np.asarray(patch_size) // 2
             local = self._sample_affine(self.spatial_transform, index)
             patch_affine = _translation(center) @ local @ _translation(-anchor)
-            output.update(self._resample_fields(item, patch_keys, patch_size, patch_affine))
+            output.update(self._resample_fields(item, crop_keys, patch_size, patch_affine))
             output["patch_to_source_affine"] = patch_affine
         else:
-            for key in patch_keys:
+            for key in crop_keys:
                 output[key] = extract_centered_patch(
                     np.asarray(item[key]),
                     center,
@@ -736,6 +951,11 @@ class PatchDataset(MedicalImageDataset):
                 output["patch_to_source_affine"] = volume_affine @ _translation(location)
             elif self.spatial_mode == "patch_grid":
                 output["patch_to_source_affine"] = _translation(location)
+        if self.spatial_mode == "patch_grid":
+            for key, plan in plans.items():
+                output[key] = self._intensity_patch(
+                    key, np.asarray(item[key]), plan, shape, location, patch_size, patch_affine
+                )
         output["patch_center"] = np.asarray(center, dtype=np.int64)
         output["patch_location"] = np.asarray(location, dtype=np.int64)
         output["image_index"] = index

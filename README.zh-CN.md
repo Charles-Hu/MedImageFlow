@@ -220,7 +220,7 @@ print(patch["patch_center"])
 如果希望随机中心来自二值 ROI 前景，把 `center_mask_key` 设置为对应字段名，例如
 `"roi"`。
 
-### 同步空间增强
+### 对齐影像与 patch 的数据增强
 
 用 `spatial_mode="volume_first"` 先变换整幅影像，再采样 patch，例如从变换后的
 ROI 选择中心。用 `spatial_mode="patch_grid"` 先在输入图像上选中心，再从完整源
@@ -229,7 +229,10 @@ ROI 选择中心。用 `spatial_mode="patch_grid"` 先在输入图像上选中�
 以下示例沿用上面的多模态病例。
 
 ```python
-from medimageflow.data import AffinePatchTransform, PatchDataset, RandomPatchSampler
+from medimageflow.data import (
+    AffinePatchTransform, IntensityAugmentation, PatchDataset, RandomPatchSampler,
+)
+from medimageflow.transforms import MinMaxNormalize
 
 dataset = PatchDataset(
     [sample],
@@ -237,18 +240,28 @@ dataset = PatchDataset(
     spatial_dims=3,
     patch_keys=("ct", "mri", "label"),
     reference_key="ct",
-    spatial_mode="volume_first",  # 改为 "patch_grid" 可仅重采样 patch 网格
+    spatial_mode="volume_first",  # 改为 "patch_grid" 可在 patch 网格上采样
     spatial_transform=AffinePatchTransform(
-        rotation_degrees=8, translation=(2, 2, 0), scale_range=(0.95, 1.05)
+        rotation_degrees=8, translation=(2, 2, 0), scale_range=(0.95, 1.05),
+        flip_probability=(0.5, 0, 0),
     ),
     spatial_seed=123,
     interpolation={"ct": "linear", "mri": "linear", "label": "nearest"},
+    image_field_transforms={"mri": MinMaxNormalize()},
+    intensity_keys=("mri",),
+    intensity_augmentation=IntensityAugmentation(
+        bias_strength=(0.0, 0.3), blur_sigma=(0.5, 1.0), blur_probability=0.25,
+        contrast_range=(0.9, 1.1), contrast_pivot=0.5,
+        gamma_range=(0.8, 1.2), intensity_range=(0, 1), noise_std=(0.0, 0.03),
+    ),
+    intensity_seed=456,
 )
 ```
 
-`spatial_seed` 控制仿射参数的抽样，采样器自身的 `seed` 控制中心。小 patch
-用 `patch_grid` 可以减少插值计算量，两种模式都需要读取完整源图像。
-坐标系、输出元数据和各向异性间距的说明见[数据集与 patch 采样指南](docs/guides/data-and-patches.md#spatial-augmentation)。
+示例中，CT、MRI 和标签以 0.5 的概率沿第一个空间数组轴同步翻转。
+强度增强只作用于 MRI。高斯模糊会读取 patch 外的邻域，bias field 使用整幅影像的坐标。
+两种模式都读取完整源数组。采样器、空间增强和强度增强分别由独立种子控制。
+各操作的顺序、单位及边界处理见[增强与 patch 采样指南](docs/guides/data-and-patches.md#intensity-augmentation)。
 
 ### 评估预测结果
 

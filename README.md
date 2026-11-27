@@ -227,7 +227,7 @@ print(patch["patch_center"])
 Set `center_mask_key` to the name of a binary ROI field, for example `"roi"`,
 to sample random centers from foreground voxels.
 
-### Apply a shared spatial augmentation
+### Augment aligned images and patches
 
 Choose `spatial_mode="volume_first"` to transform the aligned volumes and then
 sample a patch, for example from the transformed ROI. Choose
@@ -238,7 +238,10 @@ for segmentation labels. Install `medimageflow[imaging]` for SciPy resampling.
 The following example uses the multimodal sample above.
 
 ```python
-from medimageflow.data import AffinePatchTransform, PatchDataset, RandomPatchSampler
+from medimageflow.data import (
+    AffinePatchTransform, IntensityAugmentation, PatchDataset, RandomPatchSampler,
+)
+from medimageflow.transforms import MinMaxNormalize
 
 dataset = PatchDataset(
     [sample],
@@ -246,19 +249,29 @@ dataset = PatchDataset(
     spatial_dims=3,
     patch_keys=("ct", "mri", "label"),
     reference_key="ct",
-    spatial_mode="volume_first",  # use "patch_grid" to resample only the patch
+    spatial_mode="volume_first",  # switch to "patch_grid" for patch-sized sampling
     spatial_transform=AffinePatchTransform(
-        rotation_degrees=8, translation=(2, 2, 0), scale_range=(0.95, 1.05)
+        rotation_degrees=8, translation=(2, 2, 0), scale_range=(0.95, 1.05),
+        flip_probability=(0.5, 0, 0),
     ),
     spatial_seed=123,
     interpolation={"ct": "linear", "mri": "linear", "label": "nearest"},
+    image_field_transforms={"mri": MinMaxNormalize()},
+    intensity_keys=("mri",),
+    intensity_augmentation=IntensityAugmentation(
+        bias_strength=(0.0, 0.3), blur_sigma=(0.5, 1.0), blur_probability=0.25,
+        contrast_range=(0.9, 1.1), contrast_pivot=0.5,
+        gamma_range=(0.8, 1.2), intensity_range=(0, 1), noise_std=(0.0, 0.03),
+    ),
+    intensity_seed=456,
 )
 ```
 
-`spatial_seed` controls the affine draw independently of the sampler seed.
-The patch-grid mode saves interpolation work for small patches. Both modes
-read all source arrays. See [Datasets and patch sampling](docs/guides/data-and-patches.md#spatial-augmentation)
-for coordinate conventions, output metadata and anisotropic spacing.
+The example flips the first spatial array axis with probability 0.5 across CT,
+MRI and labels. Only MRI receives intensity augmentation. The blur reads
+voxels outside the patch, and the bias field uses full-image coordinates.
+Both modes read the full source arrays. The sampler, spatial transform and
+intensity effects have separate seeds. [Augmentation and boundary details](docs/guides/data-and-patches.md#intensity-augmentation)
 
 ### Evaluate a prediction
 

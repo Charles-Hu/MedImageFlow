@@ -128,7 +128,7 @@ Install `medimageflow[imaging]` for the SciPy interpolation backend. The
 following example uses a CT image, a categorical segmentation and a binary
 ROI that already share a grid. The sampler chooses the patch center. The
 affine transform supplies one spatial mapping shared by the fields. Both
-modes draw the same rotation, translation and isotropic scale for a given
+modes draw the same axis flips, rotation, translation and isotropic scale for a given
 sample and spatial seed. SciPy's `Rotation.from_euler` constructs the
 rotation. NumPy inverts the combined forward transform, and both modes use
 `scipy.ndimage.affine_transform` for interpolation.
@@ -148,6 +148,7 @@ dataset = PatchDataset(
         rotation_degrees=(0, 0, 10),
         translation=(2, 2, 0),
         scale_range=(0.95, 1.05),
+        flip_probability=(0.5, 0, 0),
     ),
     spatial_seed=123,
     interpolation={"ct": "linear", "label": "nearest", "roi": "nearest"},
@@ -170,12 +171,19 @@ an error. In `patch_grid` mode that ROI is still available for center selection.
 Whole-image transforms run before either operation. Patch transforms run after
 it. In `patch_grid` mode, output samples can draw from anywhere in the full
 input. This preserves context around the nominal patch boundaries. The
-interpolation cost scales with the output patch size. Both modes load complete
+interpolation cost scales with the output patch size plus any Gaussian blur
+context. Both modes load complete
 source arrays for each access, and `volume_first` also resamples the full
 selected volumes when augmentation is enabled.
 
 ### Parameters and interpolation
 
+- `flip_probability` is a probability per spatial array axis. A scalar gives
+  every axis the same probability. Axes are drawn independently. A flip acts
+  before rotation around the mode's pivot, with the same mapping for images,
+  masks and labels. Array axes depend on the reader and image orientation.
+  For tasks with left/right class IDs, select an appropriate axis and remap
+  those IDs explicitly if a reflection changes their meaning.
 - `rotation_degrees` sets the maximum absolute rotation. Use a scalar in 2D.
   In 3D a scalar provides the bound for all three axes, and a tuple sets the
   bound for rotation around each array axis. Forward rotations are applied
@@ -229,6 +237,50 @@ The mapping describes the patch before user-supplied `patch_transform` and
 if it will be used downstream. The default crop-only path keeps its original
 output keys. In `patch_grid` mode without a spatial transform, the mapping is
 the translation from local patch indices to source indices.
+
+## Intensity augmentation
+
+Use `IntensityAugmentation` with either spatial mode. Set `intensity_keys`
+to the image fields that should receive it, for example `("mri",)`. These
+fields must be among the requested patches. The dataset protects `label`,
+`roi` and the configured center mask. Leave custom segmentation fields out
+of `intensity_keys`. A spatial flip still moves all selected fields together.
+
+| Processing order | Parameter and units | Effect |
+| --- | --- | --- |
+| 1. MRI bias field | `bias_strength`, maximum absolute log gain | Multiply intensities by the exponential of a smooth quadratic polynomial. Sampling uses the full output grid, with coordinates normalized per axis to [−1, 1]. |
+| 2. Gaussian blur | `blur_sigma`, standard deviation in voxels | Apply SciPy's Gaussian filter independently to each channel with a kernel truncated at four standard deviations. |
+| 3. Linear contrast | `contrast_range` (factor) and `contrast_pivot` (intensity units) | Map each value `x` to `pivot + factor * (x - pivot)`. The pivot is fixed across crops. |
+| 4. Gamma | `gamma_range`, positive exponent | Apply `sign(x) * abs(x)**gamma`. With a fixed `intensity_range=(lo, hi)`, an active Gamma instead clips to those bounds, maps to [0, 1], applies the power and restores the intensity scale. |
+| 5. Gaussian noise | `noise_std`, standard deviation in input intensity units | Add independent zero-mean normal samples for each channel and voxel. |
+
+All effects default to identity. Give an effect a scalar for a fixed value
+or a pair for a uniform draw. Each effect has its own activation probability,
+for example `blur_probability=0.25` or `noise_probability=0.5`. Active effects
+produce floating-point intensities. The blur uses SciPy from the `imaging`
+extra. NumPy evaluates the polynomial, intensity arithmetic and random noise.
+The MRI bias model belongs to the low-frequency polynomial family used in
+medical image augmentation. [TorchIO bias field](https://docs.torchio.org/latest/transforms/augmentation/RandomBiasField/),
+[SciPy Gaussian filter](https://docs.scipy.org/doc/scipy/reference/generated/scipy.ndimage.gaussian_filter.html)
+
+`intensity_seed` fixes a draw for each dataset index and field name. Channels
+of a field share scalar parameters and a bias field. Each channel has its own
+noise realization. For the same draw, overlapping output coordinates receive
+identical gain and noise. Noise is generated in spatial tiles as needed, so
+even a very small patch incurs the cost of generating the tiles it intersects.
+Different patch centers can still map a shared output coordinate to different
+anatomy when using a patch-centered spatial transform.
+
+In `volume_first` the effects run on the spatially augmented full image before
+cropping. In `patch_grid` the blur reads an extra kernel radius on all sides
+of the patch and discards this margin after filtering. With a nonidentity
+affine it maps the entire expanded grid into the source, including valid
+tissue mapped from beyond the nominal output boundary. Source interpolation
+uses the field's configured padding. Bias holds its edge gain past the nominal
+canvas, while noise uses the extended output coordinates. For a plain crop, blur reflects at the
+true image edge and padding is applied to the filtered result. Crossing an
+edge with a statistical padding mode such as `median` requires processing the
+full intensity field for that crop.
 
 ## ROI center sampling
 

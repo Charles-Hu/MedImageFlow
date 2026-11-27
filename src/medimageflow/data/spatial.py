@@ -32,18 +32,21 @@ def _maxima(value: float | Sequence[float], count: int, name: str) -> NDArray[np
 
 @dataclass(frozen=True)
 class AffinePatchTransform:
-    """Random rotation, isotropic zoom and translation in voxel coordinates.
+    """Random axis flips, rotation, isotropic zoom and translation in voxel coordinates.
 
     Each angle/translation is uniform in the symmetric interval given by its
     maximum magnitude. The 2D angle is in the (row, column) plane. In 3D the
     forward rotations are applied about array axes 0, 1 and 2, in that order.
     A scale larger than one enlarges structures. The forward translation is in
     voxels along each array axis and is applied after rotation and scaling.
+    Each spatial axis flips independently with its configured probability,
+    about the same pivot and before rotation. Channels keep their order.
     """
 
     rotation_degrees: float | Sequence[float] = 0.0
     translation: float | Sequence[float] = 0.0
     scale_range: tuple[float, float] = (1.0, 1.0)
+    flip_probability: float | Sequence[float] = 0.0
 
     def sample_matrix(self, spatial_dims: int, rng: np.random.Generator) -> NDArray[np.float64]:
         """Draw a local pull matrix using SciPy; PatchDataset supplies the pivot."""
@@ -52,6 +55,9 @@ class AffinePatchTransform:
         angle_count = 1 if spatial_dims == 2 else 3
         limits = _maxima(self.rotation_degrees, angle_count, "rotation_degrees")
         shifts = _maxima(self.translation, spatial_dims, "translation")
+        flips = _maxima(self.flip_probability, spatial_dims, "flip_probability")
+        if np.any(flips > 1):
+            raise ValueError("flip_probability values must be between 0 and 1")
         scales = np.asarray(self.scale_range, dtype=np.float64)
         if scales.shape != (2,) or not np.isfinite(scales).all() or not 0 < scales[0] <= scales[1]:
             raise ValueError("scale_range must contain two positive finite values in order")
@@ -68,6 +74,9 @@ class AffinePatchTransform:
         forward = np.eye(spatial_dims + 1)
         forward[:-1, :-1] = rng.uniform(*scales) * rotation
         forward[:-1, -1] = rng.uniform(-shifts, shifts)
+        if np.any(flips):
+            # Right multiplication by the diagonal reflection flips input axes.
+            forward[:-1, :-1] *= np.where(rng.random(spatial_dims) < flips, -1, 1)
         return np.linalg.inv(forward)
 
 
@@ -80,6 +89,12 @@ _BOUNDARY_MODES = {
     "symmetric": "reflect",
     "wrap": "grid-wrap",
 }
+
+
+def validate_affine_padding(padding_mode: str) -> None:
+    """Check boundary support before choosing a direct slice or SciPy interpolation."""
+    if padding_mode not in _BOUNDARY_MODES:
+        raise ValueError(f"affine sampling supports padding modes {', '.join(_BOUNDARY_MODES)}")
 
 
 def resample_spatial(
@@ -95,8 +110,7 @@ def resample_spatial(
     """Sample the full source at the implicit output grid, preserving channel layout."""
     if interpolation not in ("linear", "nearest"):
         raise ValueError("interpolation must be 'linear' or 'nearest'")
-    if padding_mode not in _BOUNDARY_MODES:
-        raise ValueError(f"affine sampling supports padding modes {', '.join(_BOUNDARY_MODES)}")
+    validate_affine_padding(padding_mode)
     ndim = len(output_shape)
     axes = spatial_axes(array, ndim, channel_axis)
     if array.dtype.kind not in "buifc" or array.size == 0:
