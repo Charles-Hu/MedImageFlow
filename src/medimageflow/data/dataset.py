@@ -12,7 +12,7 @@ from time import perf_counter
 from typing import Any, Protocol, Union
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 
 from medimageflow.data.patch import (
     PatchSampler,
@@ -23,6 +23,7 @@ from medimageflow.data.patch import (
     resolve_patch_size,
 )
 from medimageflow.data.readers import ImageReader, ReaderRegistry
+from medimageflow.data.spatial import SpatialTransform, resample_spatial
 
 SampleDict = dict[str, Any]
 Transform = Callable[[SampleDict], SampleDict]
@@ -30,6 +31,14 @@ ArrayTransform = Callable[[NDArray[Any]], NDArray[Any]]
 FeatureTransform = Callable[[Any], Any]
 FieldSelection = Union[Sequence[str], Mapping[str, str]]
 TIMING_KEY = "__timing__"
+
+
+def _translation(offset: ArrayLike) -> NDArray[np.float64]:
+    """Homogeneous translation in spatial array-axis order, in voxels."""
+    vector = np.asarray(offset, dtype=np.float64)
+    matrix = np.eye(vector.size + 1)
+    matrix[:-1, -1] = vector
+    return matrix
 
 
 class _DefaultMask(Enum):
@@ -376,8 +385,8 @@ class PatchDataset(MedicalImageDataset):
     """Synchronously crop any number of aligned 2D or 3D arrays.
 
     Processing order is full image read -> feature transforms -> shared image
-    transform -> per-field image transforms -> one shared center/crop -> shared
-    patch transform -> per-field patch transforms.
+    transform -> per-field image transforms -> spatial augmentation and patch
+    extraction -> shared patch transform -> per-field patch transforms.
     """
 
     _patch_output_keys = frozenset({"patch_center", "patch_location", "image_index"})
@@ -403,6 +412,10 @@ class PatchDataset(MedicalImageDataset):
         padding_mode: str | Mapping[str, str] = "constant",
         padding_value: float | Mapping[str, float] = 0,
         validate_geometry: bool = False,
+        spatial_mode: str = "volume_first",
+        spatial_transform: SpatialTransform | None = None,
+        interpolation: str | Mapping[str, str] = "linear",
+        spatial_seed: int | None = None,
         timing: bool = False,
     ) -> None:
         """Initialize a synchronized multimodal patch dataset.
@@ -426,6 +439,15 @@ class PatchDataset(MedicalImageDataset):
             padding_mode: Global or per-image NumPy padding mode.
             padding_value: Global or per-image constant padding value.
             validate_geometry: Check the input voxel-to-world grids before transforms.
+            spatial_mode: "volume_first" augments about the volume midpoint before
+                selecting the center. "patch_grid" selects a source center first
+                and resamples only the requested patch about that center.
+            spatial_transform: Samples one local output-to-input voxel affine,
+                shared by all selected fields. It runs after whole-image hooks.
+            interpolation: Image interpolation ("nearest" or "linear"), or a
+                per-field mapping. Labels and ROI masks default to nearest.
+            spatial_seed: Fixed seed combined with the sample index, independent
+                of worker order. None draws fresh randomness on each access.
             timing: Whether to collect per-sample stage timings.
 
         Raises:
@@ -433,6 +455,17 @@ class PatchDataset(MedicalImageDataset):
         """
         if spatial_dims not in (2, 3):
             raise ValueError("spatial_dims must be 2 or 3")
+        if spatial_mode not in ("volume_first", "patch_grid"):
+            raise ValueError("spatial_mode must be 'volume_first' or 'patch_grid'")
+        if spatial_seed is not None and (
+            not isinstance(spatial_seed, (int, np.integer))
+            or isinstance(spatial_seed, bool)
+            or spatial_seed < 0
+        ):
+            raise ValueError("spatial_seed must be a nonnegative integer or None")
+        methods = interpolation.values() if isinstance(interpolation, Mapping) else (interpolation,)
+        if any(method not in ("linear", "nearest") for method in methods):
+            raise ValueError("interpolation methods must be 'linear' or 'nearest'")
         super().__init__(
             samples,
             readers=readers,
@@ -458,6 +491,15 @@ class PatchDataset(MedicalImageDataset):
         self.validate_geometry = validate_geometry
         self.padding_mode = padding_mode
         self.padding_value = padding_value
+        self.spatial_mode = spatial_mode
+        self.spatial_transform = spatial_transform
+        self.interpolation = (
+            dict(interpolation) if isinstance(interpolation, Mapping) else interpolation
+        )
+        self.spatial_seed = spatial_seed
+        if spatial_mode == "patch_grid" or spatial_transform is not None:
+            self._patch_output_keys = self._patch_output_keys | {"patch_to_source_affine"}
+            self._reserved_keys = self._reserved_keys | {"patch_to_source_affine"}
 
     def _read_images(self, paths: Mapping[str, str | Path]) -> SampleDict:
         if not self.validate_geometry:
@@ -531,27 +573,8 @@ class PatchDataset(MedicalImageDataset):
         """
         return setting.get(key, default) if isinstance(setting, Mapping) else setting
 
-    def _get_item(self, index: int) -> SampleDict:
-        """Load a sample and extract one synchronized multimodal patch.
-
-        Args:
-            index: Sample index.
-
-        Returns:
-            A sample dictionary containing cropped images, prepared features,
-            patch coordinates, metadata, and optional timing information.
-
-        Raises:
-            KeyError: If a requested patch image is missing.
-            ValueError: If image shapes are not aligned or configuration is invalid.
-            IndexError: If the sampler does not return a center.
-        """
-        item = super()._get_item(index)
-        conflicts = self._patch_output_keys.intersection(item)
-        if conflicts:
-            raise ValueError(f"Reserved patch output names are not allowed: {sorted(conflicts)}")
-        timing = item.pop(TIMING_KEY, None)
-        extraction_started = perf_counter() if timing is not None else 0.0
+    def _patch_fields(self, item: SampleDict) -> tuple[tuple[str, ...], tuple[int, ...]]:
+        """Resolve crop fields and their shared spatial grid after image hooks."""
         available_keys = tuple(key for key, value in item.items() if isinstance(value, np.ndarray))
         patch_keys = self.patch_keys or available_keys
         if not patch_keys:
@@ -579,16 +602,15 @@ class PatchDataset(MedicalImageDataset):
                 raise ValueError(
                     f"Array {key!r} has spatial shape {field_shape}, expected aligned shape {shape}"
                 )
+        return patch_keys, shape
 
-        center_mask = None
-        if self._require_mask and self.center_mask_key not in item:
-            raise KeyError(f"Required center mask {self.center_mask_key!r} is missing")
-        if self.center_mask_key is not None and self.center_mask_key in item:
-            center_mask = np.asarray(item[self.center_mask_key])
+    def _select_center(
+        self, shape: tuple[int, ...], mask: NDArray[Any] | None, index: int
+    ) -> tuple[int, ...]:
         centers = self.sampler.centers(
             shape,
             1,
-            center_mask=center_mask,
+            center_mask=mask,
             seed_offset=index,
         )
         try:
@@ -596,27 +618,126 @@ class PatchDataset(MedicalImageDataset):
         except StopIteration as error:
             raise IndexError("Sampler did not return a patch center") from error
 
+        if len(center) != self.spatial_dims or not all(
+            isinstance(value, (int, np.integer)) for value in center
+        ):
+            raise ValueError(f"Sampler must return {self.spatial_dims} integer center coordinates")
         full_axes = full_patch_axes(self.sampler.patch_size, self.spatial_dims)
-        center = tuple(
+        return tuple(
             shape[axis] // 2 if axis in full_axes else coordinate
             for axis, coordinate in enumerate(center)
         )
-        patch_size = resolve_patch_size(self.sampler.patch_size, shape)
-        output = dict(item)
-        for key in patch_keys:
-            mode = self._setting_for(key, self.padding_mode, "constant")
-            value = self._setting_for(key, self.padding_value, 0)
-            output[key] = extract_centered_patch(
+
+    def _sample_affine(self, transform: SpatialTransform, index: int) -> NDArray[np.float64]:
+        seed = None
+        if self.spatial_seed is not None:
+            # A distinct stream keeps affine draws independent of center draws even
+            # when both the sampler and the transform use the same user seed.
+            seed = np.random.SeedSequence([self.spatial_seed, index], spawn_key=(1,))
+        rng = np.random.default_rng(seed)
+        matrix = np.asarray(transform.sample_matrix(self.spatial_dims, rng))
+        size = self.spatial_dims + 1
+        if (
+            matrix.shape != (size, size)
+            or matrix.dtype.kind not in "iuf"
+            or not np.isfinite(matrix).all()
+            or not np.array_equal(matrix[-1], np.eye(size)[-1])
+        ):
+            raise ValueError("spatial_transform must return a finite homogeneous affine")
+        affine = matrix.astype(np.float64, copy=False)
+        if np.linalg.slogdet(affine[:-1, :-1])[0] == 0:
+            raise ValueError("spatial_transform returned a singular affine")
+        return affine
+
+    def _resample_fields(
+        self,
+        item: SampleDict,
+        keys: Sequence[str],
+        shape: tuple[int, ...],
+        matrix: NDArray[np.float64],
+    ) -> SampleDict:
+        arrays: SampleDict = {}
+        for key in keys:
+            discrete = key in ("label", "roi", self.center_mask_key)
+            if isinstance(self.interpolation, Mapping):
+                method = self.interpolation.get(key, "nearest" if discrete else "linear")
+            else:
+                method = "nearest" if discrete else self.interpolation
+            arrays[key] = resample_spatial(
                 np.asarray(item[key]),
-                center,
-                patch_size,
-                spatial_dims=self.spatial_dims,
+                shape,
+                matrix,
                 channel_axis=self._axis_for(key),
-                padding_mode=mode,
-                padding_value=value,
+                interpolation=method,
+                padding_mode=self._setting_for(key, self.padding_mode, "constant"),
+                padding_value=self._setting_for(key, self.padding_value, 0),
             )
+        return arrays
+
+    def _get_item(self, index: int) -> SampleDict:
+        """Sample one aligned patch; all affine coordinates use voxel indices."""
+        item = super()._get_item(index)
+        conflicts = self._patch_output_keys.intersection(item)
+        if conflicts:
+            raise ValueError(f"Reserved patch output names are not allowed: {sorted(conflicts)}")
+        timing = item.pop(TIMING_KEY, None)
+        extraction_started = perf_counter() if timing is not None else 0.0
+        patch_keys, shape = self._patch_fields(item)
+        mask_key = self.center_mask_key
+        if self._require_mask and mask_key not in item:
+            raise KeyError(f"Required center mask {mask_key!r} is missing")
+        center_mask = None
+        if mask_key is not None and mask_key in item:
+            center_mask = np.asarray(item[mask_key])
+            if self.spatial_transform is not None:
+                if center_mask.shape != shape:
+                    raise ValueError("center_mask shape does not match image shape")
+                if (
+                    isinstance(self.interpolation, Mapping)
+                    and self.interpolation.get(mask_key, "nearest") != "nearest"
+                ):
+                    raise ValueError(f"Center mask {mask_key!r} requires nearest interpolation")
+        volume_affine = None
+        volume_time = 0.0
+        if self.spatial_mode == "volume_first" and self.spatial_transform is not None:
+            volume_started = perf_counter() if timing is not None else 0.0
+            midpoint = (np.asarray(shape) - 1) / 2
+            local = self._sample_affine(self.spatial_transform, index)
+            volume_affine = _translation(midpoint) @ local @ _translation(-midpoint)
+            keys = patch_keys
+            if center_mask is not None and mask_key is not None and mask_key not in keys:
+                keys = (*keys, mask_key)
+            item.update(self._resample_fields(item, keys, shape, volume_affine))
+            if center_mask is not None and mask_key is not None:
+                center_mask = item[mask_key]
+            volume_time = perf_counter() - volume_started if timing is not None else 0.0
+        center = self._select_center(shape, center_mask, index)
+        patch_size = resolve_patch_size(self.sampler.patch_size, shape)
+        location = patch_start(center, patch_size)
+        output = dict(item)
+        if self.spatial_mode == "patch_grid" and self.spatial_transform is not None:
+            anchor = np.asarray(patch_size) // 2
+            local = self._sample_affine(self.spatial_transform, index)
+            patch_affine = _translation(center) @ local @ _translation(-anchor)
+            output.update(self._resample_fields(item, patch_keys, patch_size, patch_affine))
+            output["patch_to_source_affine"] = patch_affine
+        else:
+            for key in patch_keys:
+                output[key] = extract_centered_patch(
+                    np.asarray(item[key]),
+                    center,
+                    patch_size,
+                    spatial_dims=self.spatial_dims,
+                    channel_axis=self._axis_for(key),
+                    padding_mode=self._setting_for(key, self.padding_mode, "constant"),
+                    padding_value=self._setting_for(key, self.padding_value, 0),
+                )
+            if volume_affine is not None:
+                output["patch_to_source_affine"] = volume_affine @ _translation(location)
+            elif self.spatial_mode == "patch_grid":
+                output["patch_to_source_affine"] = _translation(location)
         output["patch_center"] = np.asarray(center, dtype=np.int64)
-        output["patch_location"] = np.asarray(patch_start(center, patch_size), dtype=np.int64)
+        output["patch_location"] = np.asarray(location, dtype=np.int64)
         output["image_index"] = index
         extraction_time = perf_counter() - extraction_started if timing is not None else 0.0
         processing_started = perf_counter() if timing is not None else 0.0
@@ -624,7 +745,8 @@ class PatchDataset(MedicalImageDataset):
             output = self.patch_transform(output)
         output = self._apply_field_transforms(output, self.patch_field_transforms)
         if timing is not None:
-            timing["patch_extraction"] = extraction_time
+            timing["image_processing"] += volume_time
+            timing["patch_extraction"] = extraction_time - volume_time
             timing["patch_processing"] = perf_counter() - processing_started
             output[TIMING_KEY] = timing
         return output

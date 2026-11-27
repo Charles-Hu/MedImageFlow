@@ -227,6 +227,39 @@ print(patch["patch_center"])
 Set `center_mask_key` to the name of a binary ROI field, for example `"roi"`,
 to sample random centers from foreground voxels.
 
+### Apply a shared spatial augmentation
+
+Choose `spatial_mode="volume_first"` to transform the aligned volumes and then
+sample a patch, for example from the transformed ROI. Choose
+`spatial_mode="patch_grid"` to select a center in the original input and
+resample the output patch directly from the full source images. Both modes
+share one affine across modalities and support nearest-neighbor interpolation
+for segmentation labels. Install `medimageflow[imaging]` for SciPy resampling.
+The following example uses the multimodal sample above.
+
+```python
+from medimageflow.data import AffinePatchTransform, PatchDataset, RandomPatchSampler
+
+dataset = PatchDataset(
+    [sample],
+    sampler=RandomPatchSampler((96, 96, 64), seed=42),
+    spatial_dims=3,
+    patch_keys=("ct", "mri", "label"),
+    reference_key="ct",
+    spatial_mode="patch_grid",
+    spatial_transform=AffinePatchTransform(
+        rotation_degrees=8, translation=(2, 2, 0), scale_range=(0.95, 1.05)
+    ),
+    spatial_seed=123,
+    interpolation={"ct": "linear", "mri": "linear", "label": "nearest"},
+)
+```
+
+`spatial_seed` controls the affine draw independently of the sampler seed.
+The patch-grid mode saves interpolation work for small patches. Both modes
+read all source arrays. See [Datasets and patch sampling](docs/guides/data-and-patches.md#spatial-augmentation)
+for coordinate conventions, output metadata and anisotropic spacing.
+
 ### Evaluate a prediction
 
 Segmentation metrics are NumPy-facing wrappers around optional imaging
@@ -282,15 +315,16 @@ Requires `medimageflow[imaging]`.
 
 ## Current Limitations
 
-- No automatic multimodal registration, resampling, orientation normalization,
-  or spacing alignment.
+- Multimodal inputs must be registered and placed on the same voxel grid before
+  synchronized augmentation and patch extraction.
 - `PatchDataset` reads complete images before cropping; storage-level lazy patch
   I/O and caching are not implemented.
 - `PatchDataset` returns one patch per sample access.
 - ROI sampling is supported by `RandomPatchSampler`; `GridPatchSampler` ignores
   ROI masks.
 - Each image supports at most one channel axis.
-- Built-in spatial augmentation is not yet available.
+- Built-in spatial augmentation uses voxel coordinates. With anisotropic
+  spacing, a rotation in a voxel plane can distort physical distances.
 
 More detail is available in [docs/limitations.md](docs/limitations.md).
 

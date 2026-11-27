@@ -64,8 +64,9 @@ dataset = MedicalImageDataset(
 )
 ```
 
-Use `image_transform` or `patch_transform` when multiple fields must share
-parameters, such as a synchronized random spatial augmentation.
+Use `image_transform` or `patch_transform` for custom operations on the whole
+sample dictionary. For built-in synchronized affine transforms, see
+[Spatial augmentation](#spatial-augmentation).
 
 ## Extract multimodal patches
 
@@ -86,8 +87,9 @@ dataset = PatchDataset(
 ```
 
 The returned item includes `patch_center`, `patch_location`, and `image_index`.
-These names are reserved in patch datasets. Patch locations may be negative
-when padding is needed.
+These names are reserved in patch datasets. The additional output name
+`patch_to_source_affine` is reserved when provided by the spatial mode.
+Patch locations may be negative when padding is needed.
 
 ### Verify physical alignment
 
@@ -119,6 +121,110 @@ method to return the array and its 4-by-4 voxel-to-RAS-mm affine. The built-in
 The default checks transformed array sizes during patch extraction. In either
 mode, a transform that crops, reorients, or creates image fields is responsible
 for maintaining their alignment.
+
+## Spatial augmentation
+
+Install `medimageflow[imaging]` for the SciPy interpolation backend. The
+following example uses a CT image, a categorical segmentation and a binary
+ROI that already share a grid. The sampler chooses the patch center. The
+affine transform supplies one spatial mapping shared by the fields.
+
+```python
+from medimageflow.data import AffinePatchTransform, PatchDataset, RandomPatchSampler
+
+dataset = PatchDataset(
+    [sample],
+    sampler=RandomPatchSampler((64, 64, 32), seed=42),
+    spatial_dims=3,
+    patch_keys=("ct", "label", "roi"),
+    reference_key="ct",
+    center_mask_key="roi",
+    spatial_mode="patch_grid",
+    spatial_transform=AffinePatchTransform(
+        rotation_degrees=(0, 0, 10),
+        translation=(2, 2, 0),
+        scale_range=(0.95, 1.05),
+    ),
+    spatial_seed=123,
+    interpolation={"ct": "linear", "label": "nearest", "roi": "nearest"},
+    padding_mode="constant",
+    padding_value={"ct": -1000, "label": 0, "roi": 0},
+)
+patch = dataset[0]
+```
+
+| `spatial_mode` | Order of operations | ROI and coordinates |
+| --- | --- | --- |
+| `"volume_first"` (default) | Resample selected fields about the volume center, then choose a patch center and crop. | A random ROI-based sampler uses the transformed mask. Center and location refer to the augmented grid. |
+| `"patch_grid"` | Choose a center, transform the output patch grid about the selected center, then interpolate the source images at the mapped coordinates. | A random ROI-based sampler uses the input mask. Center and location describe the nominal crop on the input grid. Translation can move the sampled content away from that center. |
+
+The two modes can select different tissue even with identical seeds. For
+example, a rotation of the full volume can move an edge ROI outside the output
+field of view. If the transformed ROI is empty, `RandomPatchSampler` raises
+an error. In `patch_grid` mode that ROI is still available for center selection.
+
+Whole-image transforms run before either operation. Patch transforms run after
+it. In `patch_grid` mode, output samples can draw from anywhere in the full
+input. This preserves context around the nominal patch boundaries. The
+interpolation cost scales with the output patch size. Both modes load complete
+source arrays for each access, and `volume_first` also resamples the full
+selected volumes when augmentation is enabled.
+
+### Parameters and interpolation
+
+- `rotation_degrees` sets the maximum absolute rotation. Use a scalar in 2D.
+  In 3D a scalar provides the bound for all three axes, and a tuple sets the
+  bound for rotation around each array axis. Forward rotations are applied
+  around axes 0, 1, then 2.
+- `translation` sets the maximum absolute shift in voxels along each spatial
+  axis. `scale_range` is a pair of positive factors from which one isotropic
+  scale is sampled. A scale above one enlarges structures. Translation is
+  applied after rotation and scaling. Angles and shifts are sampled uniformly
+  on symmetric intervals.
+- Set both `spatial_seed` and the random sampler's `seed` for repeatable
+  affine parameters and centers at a given sample index. Leaving either seed
+  unset allows its draw to vary between accesses. The two seeds govern
+  independent draws.
+- Use `"linear"` for continuous intensities and `"nearest"` for categorical
+  labels. Nearest-neighbor sampling preserves label values and dtype. Linear
+  interpolation of integers produces floating-point intensities. Explicitly
+  map custom segmentation field names to `"nearest"`. The default uses nearest
+  neighbors for `label`, `roi` and the configured center mask, and linear
+  interpolation for other fields. Interpolation preserves IDs as supplied by
+  the reader. For NIfTI labels too large for exact float32 representation,
+  use a reader that calls `read_nifti(path, dtype=None)`.
+- Spatial resampling supports `constant`, `edge`, `reflect`, `symmetric`
+  and `wrap` boundaries. Choose padding values appropriate for each field,
+  particularly the CT background and label background.
+
+All distances are in voxel indices after any whole-image transforms. An affine
+rotation across 1 mm and 5 mm axes is generally not a rigid rotation in mm.
+A physically rigid augmentation requires composing the transform with image
+geometry, or first preparing the aligned modalities on a common isotropic grid.
+`validate_geometry=True` checks source alignment independently of augmentation.
+
+### Locate patch voxels in the input
+
+`patch_center` and `patch_location` describe the selected center and nominal
+crop start in the mode's grid. To recover the source position of a
+transformed patch voxel, apply `patch_to_source_affine` to its local spatial
+indices, in array-axis order. Integer indices refer to voxel centers. For
+example, the following maps the first output voxel center into the input array
+coordinate system before applying a boundary rule.
+
+```python
+import numpy as np
+
+source_index = (patch["patch_to_source_affine"] @ np.array([0, 0, 0, 1]))[:3]
+```
+
+The result is a continuous index in the array passed to spatial augmentation.
+For a position in millimetres, apply that array's voxel-to-world affine.
+The mapping describes the patch before user-supplied `patch_transform` and
+`patch_field_transforms`. A subsequent geometry change must update the mapping
+if it will be used downstream. The default crop-only path keeps its original
+output keys. In `patch_grid` mode without a spatial transform, the mapping is
+the translation from local patch indices to source indices.
 
 ## ROI center sampling
 

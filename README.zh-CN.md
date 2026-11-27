@@ -220,6 +220,36 @@ print(patch["patch_center"])
 如果希望随机中心来自二值 ROI 前景，把 `center_mask_key` 设置为对应字段名，例如
 `"roi"`。
 
+### 同步空间增强
+
+用 `spatial_mode="volume_first"` 先变换整幅影像，再采样 patch，例如从变换后的
+ROI 选择中心。用 `spatial_mode="patch_grid"` 先在输入图像上选中心，再从完整源
+图像直接插值得到输出 patch。两种模式都让各模态共享同一次仿射变换，分割标签
+可以使用最近邻插值。请安装 `medimageflow[imaging]` 以使用 SciPy 重采样。
+以下示例沿用上面的多模态病例。
+
+```python
+from medimageflow.data import AffinePatchTransform, PatchDataset, RandomPatchSampler
+
+dataset = PatchDataset(
+    [sample],
+    sampler=RandomPatchSampler((96, 96, 64), seed=42),
+    spatial_dims=3,
+    patch_keys=("ct", "mri", "label"),
+    reference_key="ct",
+    spatial_mode="patch_grid",
+    spatial_transform=AffinePatchTransform(
+        rotation_degrees=8, translation=(2, 2, 0), scale_range=(0.95, 1.05)
+    ),
+    spatial_seed=123,
+    interpolation={"ct": "linear", "mri": "linear", "label": "nearest"},
+)
+```
+
+`spatial_seed` 控制仿射参数的抽样，采样器自身的 `seed` 控制中心。小 patch
+用 `patch_grid` 可以减少插值计算量，两种模式都需要读取完整源图像。
+坐标系、输出元数据和各向异性间距的说明见[数据集与 patch 采样指南](docs/guides/data-and-patches.md#spatial-augmentation)。
+
 ### 评估预测结果
 
 分割指标是面向 NumPy 输入的函数，底层依赖可选 imaging 库。
@@ -272,12 +302,12 @@ surface_distance = hd95(
 
 ## 当前限制
 
-- 不会自动进行多模态配准、重采样、方向标准化或 spacing 对齐。
+- 同步增强或裁剪前，多模态输入需要已经配准并处于同一体素网格上。
 - `PatchDataset` 会先完整读取图像再裁剪；尚未实现存储层面的惰性 patch I/O 或缓存。
 - `PatchDataset` 每次访问一个样本只返回一个 patch。
 - ROI 采样由 `RandomPatchSampler` 支持；`GridPatchSampler` 会忽略 ROI mask。
 - 每个图像最多支持一个 channel 轴。
-- 暂未内置空间增强。
+- 内置空间增强在体素坐标中计算。间距不同时，跨轴旋转可能改变解剖结构的物理距离。
 
 更多细节见 [docs/limitations.md](docs/limitations.md)。
 

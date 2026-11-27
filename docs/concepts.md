@@ -7,7 +7,9 @@ optional trainable `features`, an optional `id`, and optional `metadata`.
 MedImageFlow reads image paths only when a dataset item is requested.
 
 Reserved image names are `id`, `metadata`, `features`, and `__timing__`.
-`PatchDataset` also reserves `patch_center`, `patch_location`, and `image_index`.
+`PatchDataset` also reserves `patch_center`, `patch_location` and `image_index`.
+It reserves `patch_to_source_affine` in `patch_grid` mode and whenever a
+spatial transform is provided.
 
 ## SampleSource
 
@@ -37,7 +39,7 @@ be treated as training features.
 containing `id`, `metadata`, `features`, and loaded image arrays.
 
 `PatchDataset` extends the whole-image dataset by selecting one patch center and
-cropping all selected `patch_keys` with the same geometry.
+sampling all selected `patch_keys` with the same geometry.
 
 ## Reader
 
@@ -71,6 +73,15 @@ Processing order in `PatchDataset` is:
 2. Apply feature transforms.
 3. Apply shared whole-image transform.
 4. Apply image field transforms.
-5. Sample and crop patches.
+5. With `spatial_mode="volume_first"`, apply the configured spatial transform
+   to the selected volumes and center mask, then select a center and crop.
+   With `spatial_mode="patch_grid"`, select the center in the input first and
+   sample the transformed output patch directly from the selected volumes.
 6. Apply shared patch transform.
 7. Apply patch field transforms.
+
+A spatial transform supplies one affine draw per item for all selected fields.
+Its inverse maps output coordinates into the source arrays for interpolation.
+`patch_to_source_affine`, when returned, maps a local patch voxel index to a
+voxel index after the whole-image transforms and before spatial augmentation.
+See [Spatial augmentation](guides/data-and-patches.md#spatial-augmentation).

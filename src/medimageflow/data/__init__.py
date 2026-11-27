@@ -24,10 +24,12 @@ from medimageflow.data.sources import (
     DirectorySampleSource,
     MappingSampleSource,
 )
+from medimageflow.data.spatial import AffinePatchTransform, SpatialTransform
 
 __all__ = [
     "DicomSeriesReader",
     "CSVSampleSource",
+    "AffinePatchTransform",
     "ArrayTransform",
     "FeatureTransform",
     "FieldSelection",
@@ -44,6 +46,7 @@ __all__ = [
     "Sample",
     "SampleSource",
     "DirectorySampleSource",
+    "SpatialTransform",
     "TimedDataLoader",
     "create_dataloader",
 ]

@@ -3,12 +3,12 @@
 MedImageFlow is an early-stage research toolkit. These limits are intentional
 or currently unresolved.
 
-- The toolkit does not perform automatic registration, resampling, orientation
-  normalization, or spacing alignment. Aligned multimodal inputs must already
-  share the intended voxel grid before synchronized patch extraction. Set
+- Multimodal inputs must already share a registered voxel grid. Spatial
+  augmentation applies a shared transform to those inputs. Set
   `validate_geometry=True` to verify source grids when all selected readers
   supply geometry. Spatial transforms remain responsible for preserving alignment.
-- `PatchDataset` reads complete images before cropping. Storage-level lazy patch
+- `PatchDataset` reads complete images in both spatial modes. In `patch_grid`
+  mode the interpolation grid is limited to the output patch. Storage-level lazy patch
   I/O and caching are not implemented.
 - `PatchDataset` returns one patch per sample access. It does not yet expand one
   source image into multiple patches inside the dataset length.
@@ -23,5 +23,8 @@ or currently unresolved.
 - DICOM conversion is deliberately conservative. The strict converter rejects
   enhanced multi-frame DICOM, colour images, irregular geometry, duplicate or
   ambiguous slice locations, and in-plane slice displacement.
-- Built-in spatial augmentation is not available. Use shared sample transforms
-  to integrate MONAI, TorchIO, or project-specific augmentation code.
+- Built-in affine augmentation works in array-axis voxel coordinates. On
+  anisotropic volumes, a voxel-space rotation across unequal spacings can
+  distort physical lengths and angles. For a prescribed rotation in patient
+  space, use a transform that incorporates the voxel-to-world affine or
+  first resample the inputs to a suitable isotropic grid.
