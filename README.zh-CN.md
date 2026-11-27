@@ -36,6 +36,7 @@ python -m pip install medimageflow
 | Extra | 用途 |
 | --- | --- |
 | `imaging` | DICOM、NIfTI、SimpleITK、nibabel、MedPy、scikit-image、SciPy 后端指标 |
+| `augmentation` | MONAI 偏置场与线性对比度、TorchIO Gamma、SciPy 滤波 |
 | `torch` | `create_dataloader` 与 PyTorch DataLoader 集成 |
 | `visualization` | 基于 Matplotlib 的图像与形变场可视化 |
 | `notebooks` | 运行示例 Notebook 所需的 JupyterLab、IPython kernel 和相关依赖 |
@@ -225,8 +226,8 @@ print(patch["patch_center"])
 用 `spatial_mode="volume_first"` 先变换整幅影像，再采样 patch，例如从变换后的
 ROI 选择中心。用 `spatial_mode="patch_grid"` 先在输入图像上选中心，再从完整源
 图像直接插值得到输出 patch。两种模式都让各模态共享同一次仿射变换，分割标签
-可以使用最近邻插值。请安装 `medimageflow[imaging]` 以使用 SciPy 重采样。
-以下示例沿用上面的多模态病例。
+可以使用最近邻插值。安装 `medimageflow[imaging,augmentation]` 后，以下多模态示例会使用
+MONAI 的偏置场与线性对比度算子，以及 TorchIO 的 Gamma 算子。
 
 ```python
 from medimageflow.data import (
@@ -259,8 +260,10 @@ dataset = PatchDataset(
 ```
 
 示例中，CT、MRI 和标签以 0.5 的概率沿第一个空间数组轴同步翻转。
-强度增强只作用于 MRI。高斯模糊会读取 patch 外的邻域，bias field 使用整幅影像的坐标。
+强度增强只作用于 MRI。高斯模糊会读取 patch 外的邻域。两条路径都在整幅影像坐标下
+计算同一个 MONAI 偏置场，加速路径只求出所需区域的增益。
 两种模式都读取完整源数组。采样器、空间增强和强度增强分别由独立种子控制。
+缺少相应可选依赖时，该项使用原有 NumPy 实现。切换偏置场后端，同一种子会产生不同的场。
 各操作的顺序、单位及边界处理见[增强与 patch 采样指南](docs/guides/data-and-patches.md#intensity-augmentation)。
 
 ### 评估预测结果

@@ -41,6 +41,7 @@ Install extras for the workflows you use:
 | Extra | Use case |
 | --- | --- |
 | `imaging` | DICOM, NIfTI, SimpleITK, nibabel, MedPy, scikit-image, SciPy-backed metrics |
+| `augmentation` | MONAI bias field and linear contrast, TorchIO Gamma, SciPy filtering |
 | `torch` | `create_dataloader` and PyTorch DataLoader integration |
 | `visualization` | Matplotlib-based image and field visualization |
 | `notebooks` | JupyterLab, IPython kernel, and dependencies used by the example notebooks |
@@ -234,8 +235,8 @@ sample a patch, for example from the transformed ROI. Choose
 `spatial_mode="patch_grid"` to select a center in the original input and
 resample the output patch directly from the full source images. Both modes
 share one affine across modalities and support nearest-neighbor interpolation
-for segmentation labels. Install `medimageflow[imaging]` for SciPy resampling.
-The following example uses the multimodal sample above.
+for segmentation labels. Install `medimageflow[imaging,augmentation]` to run
+the following example with MONAI and TorchIO on the multimodal sample above.
 
 ```python
 from medimageflow.data import (
@@ -269,7 +270,8 @@ dataset = PatchDataset(
 
 The example flips the first spatial array axis with probability 0.5 across CT,
 MRI and labels. Only MRI receives intensity augmentation. The blur reads
-voxels outside the patch, and the bias field uses full-image coordinates.
+voxels outside the patch. Both modes evaluate the same MONAI bias field in
+full-image coordinates. A patch computes the gain only where needed.
 Both modes read the full source arrays. The sampler, spatial transform and
 intensity effects have separate seeds. [Augmentation and boundary details](docs/guides/data-and-patches.md#intensity-augmentation)
 

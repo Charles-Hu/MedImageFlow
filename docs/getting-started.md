@@ -9,6 +9,7 @@ on disk to a batch.
 python -m pip install medimageflow
 python -m pip install "medimageflow[torch]"      # DataLoader support
 python -m pip install "medimageflow[imaging]"    # DICOM, NIfTI, metrics
+python -m pip install "medimageflow[augmentation]"  # MONAI and TorchIO intensity operators
 ```
 
 From a local checkout:

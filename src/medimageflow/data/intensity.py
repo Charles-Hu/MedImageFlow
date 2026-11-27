@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from importlib.util import find_spec
 from itertools import combinations, product
 from operator import index
 from typing import Any, Union
@@ -11,6 +12,8 @@ from typing import Any, Union
 import numpy as np
 from numpy.typing import NDArray
 
+from medimageflow.data._bias import bias_multiplier
+from medimageflow.data._contrast import apply_contrast, apply_gamma
 from medimageflow.data.patch import spatial_axes
 from medimageflow.utils.optional import require
 
@@ -35,6 +38,8 @@ class IntensityAugmentation:
     voxels. Contrast pivot and noise standard deviation use the field's intensity units.
     Bias is a positive multiplicative field with bounded log magnitude.
     Gamma uses a signed power unless a fixed intensity_range is supplied.
+    Both sampling modes prefer MONAI for bias and contrast and TorchIO for Gamma
+    when the corresponding optional backends are installed.
     """
 
     blur_sigma: _Range = 0.0
@@ -97,6 +102,8 @@ class IntensityAugmentation:
             intensity_range=self.intensity_range,
             noise_std=noise,
             noise_seed=int(rng.integers(0, 2**63, dtype=np.uint64)),
+            # Draw last to preserve existing noise streams and other effect parameters.
+            bias_seed=int(rng.integers(0, 2**32, dtype=np.uint32)),
         )
 
 
@@ -114,6 +121,8 @@ class IntensityPlan:
     intensity_range: tuple[float, float] | None
     noise_std: float
     noise_seed: int
+    # Plans saved before the MONAI backend carry the original coefficients only.
+    bias_seed: int | None = None
 
     @property
     def halo(self) -> tuple[int, ...]:
@@ -137,7 +146,13 @@ class IntensityPlan:
     def _bias_multiplier(
         self, origin: tuple[int, ...], shape: tuple[int, ...], full_shape: tuple[int, ...]
     ) -> NDArray[np.float64]:
-        """Evaluate a quadratic log-bias at global voxel centers; singleton axes use zero."""
+        """Evaluate the preferred MONAI field, or the original NumPy field."""
+        if (
+            self.bias_seed is not None
+            and find_spec("monai") is not None
+            and find_spec("scipy") is not None
+        ):
+            return bias_multiplier(origin, shape, full_shape, self.bias_strength, self.bias_seed)
         coordinates = []
         for start, extent, total in zip(origin, shape, full_shape):
             values = np.arange(start, start + extent, dtype=np.float64)
@@ -231,11 +246,16 @@ class IntensityPlan:
                 planes, sigma=sigma, output=planes, mode="reflect", truncate=4.0
             )
         if self.contrast != 1:
-            planes -= self.contrast_pivot
-            planes *= self.contrast
-            planes += self.contrast_pivot
+            if dtype.itemsize <= 8 and find_spec("monai") is not None:
+                planes[:] = apply_contrast(planes, self.contrast, self.contrast_pivot)
+            else:
+                planes -= self.contrast_pivot
+                planes *= self.contrast
+                planes += self.contrast_pivot
         if self.gamma != 1:
-            if self.intensity_range is None:
+            if dtype.itemsize <= 8 and find_spec("torchio") is not None:
+                planes[:] = apply_gamma(planes, self.gamma, self.intensity_range)
+            elif self.intensity_range is None:
                 planes[:] = np.copysign(np.power(np.abs(planes), self.gamma), planes)
             else:
                 low, high = self.intensity_range

@@ -91,7 +91,11 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - name: Install imaging and visualization backends
-        run: python -m pip install -e ".[imaging,visualization,dev]"
+      - name: Install CPU PyTorch
+        run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Install imaging, augmentation and visualization backends
+        run: python -m pip install -e ".[imaging,augmentation,visualization,dev]"
+      - name: Verify augmentation backends
+        run: python -c "import monai, torchio; print(monai.__version__, torchio.__version__)"
       - name: Run the suite with real backends
         run: python -m pytest

@@ -246,22 +246,37 @@ fields must be among the requested patches. The dataset protects `label`,
 `roi` and the configured center mask. Leave custom segmentation fields out
 of `intensity_keys`. A spatial flip still moves all selected fields together.
 
+Install the preferred intensity backends with `pip install "medimageflow[augmentation]"`
+or `pip install -e ".[augmentation]"` from a checkout. Both sampling modes
+select the same operator for each effect.
+
 | Processing order | Parameter and units | Effect |
 | --- | --- | --- |
-| 1. MRI bias field | `bias_strength`, maximum absolute log gain | Multiply intensities by the exponential of a smooth quadratic polynomial. Sampling uses the full output grid, with coordinates normalized per axis to [−1, 1]. |
+| 1. MRI bias field | `bias_strength`, maximum absolute log gain | Multiply by a smooth gain drawn with MONAI `RandBiasField(degree=2)`. Its log gain has degree at most two per axis on the normalized full output grid. |
 | 2. Gaussian blur | `blur_sigma`, standard deviation in voxels | Apply SciPy's Gaussian filter independently to each channel with a kernel truncated at four standard deviations. |
-| 3. Linear contrast | `contrast_range` (factor) and `contrast_pivot` (intensity units) | Map each value `x` to `pivot + factor * (x - pivot)`. The pivot is fixed across crops. |
-| 4. Gamma | `gamma_range`, positive exponent | Apply `sign(x) * abs(x)**gamma`. With a fixed `intensity_range=(lo, hi)`, an active Gamma instead clips to those bounds, maps to [0, 1], applies the power and restores the intensity scale. |
+| 3. Linear contrast | `contrast_range` (factor) and `contrast_pivot` (intensity units) | MONAI `ScaleIntensityRange` scales around the specified pivot with clipping disabled, giving `pivot + factor * (x - pivot)` on every crop. |
+| 4. Gamma | `gamma_range`, positive exponent | TorchIO Gamma's `power` kernel applies a sign-preserving power. With a fixed `intensity_range=(lo, hi)`, the adapter clips and normalizes to [0, 1] before invoking the kernel, then restores the intensity scale. |
 | 5. Gaussian noise | `noise_std`, standard deviation in input intensity units | Add independent zero-mean normal samples for each channel and voxel. |
 
 All effects default to identity. Give an effect a scalar for a fixed value
 or a pair for a uniform draw. Each effect has its own activation probability,
 for example `blur_probability=0.25` or `noise_probability=0.5`. Active effects
-produce floating-point intensities. The blur uses SciPy from the `imaging`
-extra. NumPy evaluates the polynomial, intensity arithmetic and random noise.
-The MRI bias model belongs to the low-frequency polynomial family used in
-medical image augmentation. [TorchIO bias field](https://docs.torchio.org/latest/transforms/augmentation/RandomBiasField/),
-[SciPy Gaussian filter](https://docs.scipy.org/doc/scipy/reference/generated/scipy.ndimage.gaussian_filter.html)
+produce floating-point intensities. NumPy generates the Gaussian noise.
+
+For bias, MONAI generates gain samples at three nodes per axis, nine in 2D
+or 27 in 3D. Those nodes determine the full log field. SciPy quadratic
+interpolation evaluates that field at the global coordinates needed for the
+current region. The patch cost scales with the patch and its blur margin.
+Tests compare this reconstruction with the native MONAI transform run on
+the full image. [MONAI intensity transforms](https://github.com/Project-MONAI/MONAI/blob/1.5.1/monai/transforms/intensity/array.py)
+
+Backends are loaded on demand. Gamma falls back to the existing NumPy
+implementation when TorchIO is absent. Contrast does so when MONAI is absent,
+and bias does so when MONAI or SciPy is absent. NumPy also handles Gamma and
+contrast on floating-point types wider than 64 bits. The original NumPy and
+MONAI bias models draw different coefficients for a given seed. For exact
+experiment replay, record the backend packages and their versions along with
+the seeds.
 
 `intensity_seed` fixes a draw for each dataset index and field name. Channels
 of a field share scalar parameters and a bias field. Each channel has its own

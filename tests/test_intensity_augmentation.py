@@ -1,5 +1,7 @@
 """Independent numerical references for whole-volume and patch-local intensity augmentation."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -363,3 +365,50 @@ def test_unsupported_intensity_dtype_rejected_for_wholly_padded_patch(tmp_path, 
     sample = _save(tmp_path, image=np.ones((4, 4), dtype=np.complex64))
     with pytest.raises(ValueError, match="real|dtype|complex"):
         _dataset(sample, mode, {"contrast_range": 2}, (3, 3), (10, 10))[0]
+
+
+@pytest.mark.parametrize("mode", ["volume_first", "patch_grid"])
+def test_dataset_prefers_upstream_operators_on_the_requested_region(tmp_path, monkeypatch, mode):
+    monai = pytest.importorskip("monai.transforms")
+    gamma = pytest.importorskip("torchio.transforms.augmentation.intensity.random_gamma")
+    pytest.importorskip("scipy.ndimage")
+    seen = {}
+
+    def record(owner, method, name, image_arg):
+        operator = getattr(owner, method)
+
+        def wrapped(*args, **kwargs):
+            seen.setdefault(name, []).append(tuple(args[image_arg].shape))
+            return operator(*args, **kwargs)
+
+        monkeypatch.setattr(owner, method, wrapped)
+
+    record(monai.ScaleIntensityRange, "__call__", "contrast", 1)
+    record(monai.RandBiasField, "__call__", "bias", 1)
+    record(gamma, "power", "gamma", 0)
+    size, shape = (7, 8, 9), (31, 32, 33)
+    image = np.ones(shape, dtype=np.float32)
+    sample = _save(tmp_path, image=image, label=image.astype(np.uint8))
+    item = _dataset(
+        sample, mode, dict(bias_strength=0.3, blur_sigma=1, contrast_range=1.5, gamma_range=0.8),
+        size, (15, 16, 17),
+    )[0]
+    # Gaussian radius four adds eight voxels to each patch side length.
+    processed = shape if mode == "volume_first" else tuple(n + 8 for n in size)
+    assert seen == {
+        "bias": [(1, 3, 3, 3)],
+        "contrast": [(1, *processed)],
+        "gamma": [(1, *processed)],
+    }
+    assert np.ptp(item["image"]) > 0
+    np.testing.assert_array_equal(item["label"], np.ones(size, dtype=np.uint8))
+
+
+def test_bias_plan_saved_before_monai_replays_its_coefficients():
+    plan = IntensityAugmentation(bias_strength=0.3).sample(2, np.random.default_rng(4))
+    # Older plans store the explicit NumPy coefficients. The first one multiplies x.
+    legacy = replace(plan, bias_seed=None, bias_coefficients=(1, 0, 0, 0, 0))
+    image = np.ones((9, 7))
+    result = legacy.apply(image, channel_axis=None, origin=(0, 0), full_shape=image.shape)
+    expected = np.broadcast_to(np.exp(0.3 * np.linspace(-1, 1, 9))[:, None], image.shape)
+    np.testing.assert_allclose(result, expected, atol=1e-14)
