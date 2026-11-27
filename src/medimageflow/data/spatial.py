@@ -46,28 +46,29 @@ class AffinePatchTransform:
     scale_range: tuple[float, float] = (1.0, 1.0)
 
     def sample_matrix(self, spatial_dims: int, rng: np.random.Generator) -> NDArray[np.float64]:
-        """Draw a local pull matrix; PatchDataset supplies the pivot."""
+        """Draw a local pull matrix using SciPy; PatchDataset supplies the pivot."""
         if spatial_dims not in (2, 3):
             raise ValueError("spatial_dims must be 2 or 3")
-        planes = ((0, 1),) if spatial_dims == 2 else ((1, 2), (2, 0), (0, 1))
-        limits = _maxima(self.rotation_degrees, len(planes), "rotation_degrees")
+        angle_count = 1 if spatial_dims == 2 else 3
+        limits = _maxima(self.rotation_degrees, angle_count, "rotation_degrees")
         shifts = _maxima(self.translation, spatial_dims, "translation")
         scales = np.asarray(self.scale_range, dtype=np.float64)
         if scales.shape != (2,) or not np.isfinite(scales).all() or not 0 < scales[0] <= scales[1]:
             raise ValueError("scale_range must contain two positive finite values in order")
 
-        rotation = np.eye(spatial_dims)
-        for (i, j), angle in zip(planes, np.deg2rad(rng.uniform(-limits, limits))):
-            c, s = np.cos(angle), np.sin(angle)
-            step = np.eye(spatial_dims)
-            step[i, i] = step[j, j] = c
-            step[i, j], step[j, i] = -s, s
-            rotation = step @ rotation
-        inverse = rotation.T / rng.uniform(*scales)
-        matrix = np.eye(spatial_dims + 1)
-        matrix[:-1, :-1] = inverse
-        matrix[:-1, -1] = -(inverse @ rng.uniform(-shifts, shifts))
-        return matrix
+        rotations = require("scipy.spatial.transform", extra="imaging").Rotation
+        angles = rng.uniform(-limits, limits, size=angle_count)
+        # SciPy's x, y, z here are array axes 0, 1, 2. Lowercase denotes
+        # rotations about fixed axes; a 2D rotation lies in the first two axes.
+        if spatial_dims == 2:
+            rotation = rotations.from_euler("z", angles[0], degrees=True).as_matrix()[:2, :2]
+        else:
+            rotation = rotations.from_euler("xyz", angles, degrees=True).as_matrix()
+
+        forward = np.eye(spatial_dims + 1)
+        forward[:-1, :-1] = rng.uniform(*scales) * rotation
+        forward[:-1, -1] = rng.uniform(-shifts, shifts)
+        return np.linalg.inv(forward)
 
 
 # The public names follow numpy.pad, including its distinction between

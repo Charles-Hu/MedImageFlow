@@ -1,3 +1,4 @@
+import sys
 from itertools import product
 
 import numpy as np
@@ -9,6 +10,7 @@ from medimageflow.data.spatial import resample_spatial
 
 @pytest.mark.parametrize("ndim", [2, 3])
 def test_random_affine_reverses_forward_transform(ndim):
+    pytest.importorskip("scipy.spatial.transform")
     angles = [25] if ndim == 2 else [18, 27, 35]
     translation = np.arange(1, ndim + 1)
     transform = AffinePatchTransform(angles, translation, (0.8, 1.4))
@@ -40,6 +42,12 @@ def test_random_affine_reverses_forward_transform(ndim):
 def test_invalid_affine_limits(kwargs):
     with pytest.raises(ValueError):
         AffinePatchTransform(**kwargs).sample_matrix(2, np.random.default_rng(0))
+
+
+def test_builtin_matrix_reports_missing_scipy(monkeypatch):
+    monkeypatch.setitem(sys.modules, "scipy.spatial.transform", None)
+    with pytest.raises(ImportError, match="medimageflow\\[imaging\\]"):
+        AffinePatchTransform(rotation_degrees=10).sample_matrix(3, np.random.default_rng(0))
 
 
 @pytest.mark.parametrize("dtype", [np.int64, np.uint64])

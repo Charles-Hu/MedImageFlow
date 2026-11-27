@@ -127,7 +127,11 @@ for maintaining their alignment.
 Install `medimageflow[imaging]` for the SciPy interpolation backend. The
 following example uses a CT image, a categorical segmentation and a binary
 ROI that already share a grid. The sampler chooses the patch center. The
-affine transform supplies one spatial mapping shared by the fields.
+affine transform supplies one spatial mapping shared by the fields. Both
+modes draw the same rotation, translation and isotropic scale for a given
+sample and spatial seed. SciPy's `Rotation.from_euler` constructs the
+rotation. NumPy inverts the combined forward transform, and both modes use
+`scipy.ndimage.affine_transform` for interpolation.
 
 ```python
 from medimageflow.data import AffinePatchTransform, PatchDataset, RandomPatchSampler
@@ -139,7 +143,7 @@ dataset = PatchDataset(
     patch_keys=("ct", "label", "roi"),
     reference_key="ct",
     center_mask_key="roi",
-    spatial_mode="patch_grid",
+    spatial_mode="volume_first",  # use "patch_grid" to resample only the patch
     spatial_transform=AffinePatchTransform(
         rotation_degrees=(0, 0, 10),
         translation=(2, 2, 0),

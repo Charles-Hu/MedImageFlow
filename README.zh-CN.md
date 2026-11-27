@@ -237,7 +237,7 @@ dataset = PatchDataset(
     spatial_dims=3,
     patch_keys=("ct", "mri", "label"),
     reference_key="ct",
-    spatial_mode="patch_grid",
+    spatial_mode="volume_first",  # 改为 "patch_grid" 可仅重采样 patch 网格
     spatial_transform=AffinePatchTransform(
         rotation_degrees=8, translation=(2, 2, 0), scale_range=(0.95, 1.05)
     ),
