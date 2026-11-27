@@ -31,7 +31,7 @@ def bias_multiplier(
     # Three nodes per axis determine MONAI's degree-two log field exactly.
     # Use unit strength here, so even large requested strengths can be applied
     # locally without overflow at distant nodes affecting the result.
-    anchors = np.ones((1,) + (3,) * ndim, dtype=np.float64)
+    anchors: NDArray[np.float64] = np.ones((1,) + (3,) * ndim, dtype=np.float64)
     log_gain = np.log(np.asarray(transform(anchors))[0])
     nodes = [-1.0, 0.0, 1.0]
     basis = interpolate.make_interp_spline(nodes, np.eye(3), k=2)
