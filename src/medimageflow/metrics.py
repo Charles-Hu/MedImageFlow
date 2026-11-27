@@ -115,23 +115,37 @@ def ssim(
     """Return structural similarity using ``skimage.metrics.structural_similarity``.
 
     Pass ``data_range`` explicitly for floating-point images. Additional keyword
-    arguments are forwarded unchanged to scikit-image.
+    arguments configure the local window. The mask selects window centers in
+    the same valid interior used by scikit-image for the global score.
     """
     prediction_array, target_array = _matching_arrays(prediction, target)
     mask_array = _validated_mask(mask, prediction_array.shape)
     metrics = require("skimage.metrics", extra="imaging")
+    if kwargs.pop("full", False) or kwargs.pop("gradient", False):
+        raise ValueError("ssim returns a scalar; full and gradient outputs are unsupported")
     if mask_array is None:
         return float(
             metrics.structural_similarity(
                 target_array, prediction_array, data_range=data_range, **kwargs
             )
         )
-    if "full" in kwargs:
-        raise TypeError("full is managed internally when mask is provided")
     _, similarity_map = metrics.structural_similarity(
         target_array, prediction_array, data_range=data_range, full=True, **kwargs
     )
-    return float(np.mean(similarity_map[mask_array]))
+    # scikit-image excludes the window radius on each spatial boundary.
+    win_size = kwargs.get("win_size")
+    if win_size is None:
+        radius = int(3.5 * kwargs.get("sigma", 1.5) + 0.5) if kwargs.get("gaussian_weights") else 3
+    else:
+        radius = win_size // 2
+    interior = [slice(radius, -radius or None)] * prediction_array.ndim
+    channel_axis = kwargs.get("channel_axis")
+    if channel_axis is not None:
+        interior[channel_axis] = slice(None)
+    selected = similarity_map[tuple(interior)][mask_array[tuple(interior)]]
+    if not selected.size:
+        raise ValueError("mask must select at least one valid SSIM window center")
+    return float(np.mean(selected, dtype=np.float64))
 
 
 def psnr(
@@ -148,7 +162,9 @@ def psnr(
     if mask_array is not None:
         prediction_array = prediction_array[mask_array]
         target_array = target_array[mask_array]
-    return float(metrics.peak_signal_noise_ratio(target_array, prediction_array, data_range))
+    return float(
+        metrics.peak_signal_noise_ratio(target_array, prediction_array, data_range=data_range)
+    )
 
 
 def gradient_mae(
@@ -166,8 +182,8 @@ def gradient_mae(
     prediction_array, target_array = _matching_arrays(prediction, target)
     mask_array = _validated_mask(mask, prediction_array.shape)
     filters = require("skimage.filters", extra="imaging")
-    prediction_gradient = filters.sobel(prediction_array, axis=axis)
-    target_gradient = filters.sobel(target_array, axis=axis)
+    prediction_gradient = filters.sobel(np.asarray(prediction_array, dtype=np.float64), axis=axis)
+    target_gradient = filters.sobel(np.asarray(target_array, dtype=np.float64), axis=axis)
     difference = np.abs(prediction_gradient - target_gradient)
     return float(np.mean(difference if mask_array is None else difference[mask_array]))
 
@@ -188,16 +204,11 @@ def gcc(
     prediction_float = np.asarray(prediction_array, dtype=np.float64)
     target_float = np.asarray(target_array, dtype=np.float64)
 
-    prediction_mean = float(np.mean(prediction_float))
-    target_mean = float(np.mean(target_float))
-    cross = float(np.mean(prediction_float * target_float)) - prediction_mean * target_mean
-    prediction_variance = float(np.mean(np.square(prediction_float))) - prediction_mean**2
-    target_variance = float(np.mean(np.square(target_float))) - target_mean**2
-    denominator = np.sqrt(max(prediction_variance, 0.0)) * np.sqrt(
-        max(target_variance, 0.0)
-    )
-    correlation = cross / (denominator + epsilon)
-    return float(correlation)
+    prediction_centered = prediction_float - np.mean(prediction_float)
+    target_centered = target_float - np.mean(target_float)
+    cross = np.mean(prediction_centered * target_centered)
+    denominator = np.sqrt(np.mean(prediction_centered**2)) * np.sqrt(np.mean(target_centered**2))
+    return float(cross / (denominator + epsilon))
 
 
 def _window_sum_3d(array: NDArray[np.float64], window: int) -> NDArray[np.float64]:
@@ -277,45 +288,24 @@ def ncc(
     return float(np.mean(selected))
 
 
-def _component_last_deformation(deformation: ArrayLike) -> NDArray[np.float64]:
-    """Validate a 2D or 3D deformation and move its component axis last."""
+def _component_last_deformation(
+    deformation: ArrayLike, component_axis: int | None
+) -> NDArray[np.float64]:
+    """Move the vector components of a batched 2D or 3D field to the last axis."""
     field = np.asarray(deformation, dtype=np.float64)
     if field.ndim not in (4, 5):
-        raise ValueError("deformation must be a four- or five-dimensional array")
+        raise ValueError("deformation must have a batch axis and two or three spatial axes")
     components = field.ndim - 2
-    if field.shape[-1] != components:
-        if field.shape[1] != components:
-            raise ValueError(
-                f"deformation must have a component axis of length {components}"
-            )
-        field = np.moveaxis(field, 1, -1)
-    return field
-
-
-def _jacobian_determinant(deformation: ArrayLike) -> NDArray[np.float64]:
-    """Return forward-difference Jacobian determinants for a deformation grid."""
-    field = _component_last_deformation(deformation)
-
-    field = (field + 1.0) / 2.0
-    spatial_shape = field.shape[1:-1]
-    scale = np.asarray(spatial_shape, dtype=np.float64).reshape(
-        (1,) * (field.ndim - 1) + (len(spatial_shape),)
-    )
-    field = field * scale
-
-    if field.ndim == 4:
-        dy = field[:, 1:, :-1, :] - field[:, :-1, :-1, :]
-        dx = field[:, :-1, 1:, :] - field[:, :-1, :-1, :]
-        return dx[..., 0] * dy[..., 1] - dx[..., 1] * dy[..., 0]
-
-    dy = field[:, 1:, :-1, :-1, :] - field[:, :-1, :-1, :-1, :]
-    dx = field[:, :-1, 1:, :-1, :] - field[:, :-1, :-1, :-1, :]
-    dz = field[:, :-1, :-1, 1:, :] - field[:, :-1, :-1, :-1, :]
-
-    determinant0 = dx[..., 0] * (dy[..., 1] * dz[..., 2] - dy[..., 2] * dz[..., 1])
-    determinant1 = dx[..., 1] * (dy[..., 0] * dz[..., 2] - dy[..., 2] * dz[..., 0])
-    determinant2 = dx[..., 2] * (dy[..., 0] * dz[..., 1] - dy[..., 1] * dz[..., 0])
-    return determinant0 - determinant1 + determinant2
+    if component_axis is None:
+        candidates = [axis for axis in (1, field.ndim - 1) if field.shape[axis] == components]
+        if len(candidates) != 1:
+            raise ValueError("cannot infer component_axis; specify the vector component axis")
+        component_axis = candidates[0]
+    if not -field.ndim <= component_axis < field.ndim:
+        raise ValueError("component_axis is outside the deformation dimensions")
+    if component_axis % field.ndim == 0 or field.shape[component_axis] != components:
+        raise ValueError(f"component_axis must be a non-batch axis of length {components}")
+    return np.moveaxis(field, component_axis, -1)
 
 
 def _coordinate_jacobian_determinant(field: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -325,9 +315,9 @@ def _coordinate_jacobian_determinant(field: NDArray[np.float64]) -> NDArray[np.f
         dx = field[:, :-1, 1:, :] - field[:, :-1, :-1, :]
         return dx[..., 0] * dy[..., 1] - dx[..., 1] * dy[..., 0]
 
-    dy = field[:, 1:, :-1, :-1, :] - field[:, :-1, :-1, :-1, :]
-    dx = field[:, :-1, 1:, :-1, :] - field[:, :-1, :-1, :-1, :]
-    dz = field[:, :-1, :-1, 1:, :] - field[:, :-1, :-1, :-1, :]
+    dz = field[:, 1:, :-1, :-1, :] - field[:, :-1, :-1, :-1, :]
+    dy = field[:, :-1, 1:, :-1, :] - field[:, :-1, :-1, :-1, :]
+    dx = field[:, :-1, :-1, 1:, :] - field[:, :-1, :-1, :-1, :]
 
     determinant0 = dx[..., 0] * (dy[..., 1] * dz[..., 2] - dy[..., 2] * dz[..., 1])
     determinant1 = dx[..., 1] * (dy[..., 0] * dz[..., 2] - dy[..., 2] * dz[..., 0])
@@ -372,9 +362,18 @@ def _masked_jacobian_values(
     return determinant[mask_array]
 
 
+def _negative_jacobian_percentage(field: NDArray[np.float64], mask: ArrayLike | None) -> float:
+    determinant = _coordinate_jacobian_determinant(field)
+    selected = _masked_jacobian_values(field, determinant, mask)
+    if selected.size == 0 or not np.isfinite(selected).all():
+        raise ValueError("Jacobian evaluation requires a nonempty set of finite determinants")
+    return float(np.mean(selected < 0.0) * 100.0)
+
+
 def negative_jacobian_percentage_from_grid(
     deformation_grid: ArrayLike,
     *,
+    component_axis: int | None = None,
     mask: ArrayLike | None = None,
 ) -> float:
     """Return the percentage of negative determinants in a normalized grid.
@@ -383,15 +382,15 @@ def negative_jacobian_percentage_from_grid(
     component-last or component-first layout. A mask may match either the
     original batch/spatial shape or the forward-difference determinant shape.
     """
-    field = _component_last_deformation(deformation_grid)
-    determinant = _jacobian_determinant(field)
-    selected = _masked_jacobian_values(field, determinant, mask)
-    return float(np.mean(selected < 0.0) * 100.0)
+    field = _component_last_deformation(deformation_grid, component_axis)
+    # Converting normalized coordinates to voxels preserves the determinant sign.
+    return _negative_jacobian_percentage(field, mask)
 
 
 def negative_jacobian_percentage_from_displacement(
     displacement: ArrayLike,
     *,
+    component_axis: int | None = None,
     mask: ArrayLike | None = None,
 ) -> float:
     """Return the percentage of negative determinants for ``phi(x) = x + u(x)``.
@@ -400,16 +399,15 @@ def negative_jacobian_percentage_from_displacement(
     component-last or component-first layout. Components are ordered as
     ``(x, y)`` or ``(x, y, z)``.
     """
-    field = _component_last_deformation(displacement)
+    field = _component_last_deformation(displacement, component_axis)
     coordinate_field = _identity_coordinate_field(field) + field
-    determinant = _coordinate_jacobian_determinant(coordinate_field)
-    selected = _masked_jacobian_values(field, determinant, mask)
-    return float(np.mean(selected < 0.0) * 100.0)
+    return _negative_jacobian_percentage(coordinate_field, mask)
 
 
 def deformation_smoothness(
     deformation: ArrayLike,
     *,
+    component_axis: int | None = None,
     mask: ArrayLike | None = None,
 ) -> float:
     """Return first-order spatial smoothness energy of a deformation field.
@@ -418,7 +416,7 @@ def deformation_smoothness(
     difference of every vector component. Lower values indicate a smoother
     deformation field.
     """
-    field = _component_last_deformation(deformation)
+    field = _component_last_deformation(deformation, component_axis)
     spatial_shape = field.shape[:-1]
     mask_array = _validated_mask(mask, spatial_shape)
     smoothness = 0.0
@@ -448,10 +446,11 @@ def deformation_smoothness(
 def deformation_magnitude(
     deformation: ArrayLike,
     *,
+    component_axis: int | None = None,
     mask: ArrayLike | None = None,
 ) -> float:
     """Return mean squared vector magnitude of a deformation field."""
-    field = _component_last_deformation(deformation)
+    field = _component_last_deformation(deformation, component_axis)
     mask_array = _validated_mask(mask, field.shape[:-1])
     squared_magnitude = np.sum(np.square(field), axis=-1)
     selected = squared_magnitude if mask_array is None else squared_magnitude[mask_array]
@@ -752,6 +751,7 @@ def aggregate_metrics(
     | Mapping[str, MetricCallable],
     *,
     metric_kwargs: Mapping[str, Mapping[str, Any]] | None = None,
+    case_metric_kwargs: Sequence[Mapping[str, Mapping[str, Any]]] | None = None,
     paired_t_test: bool = False,
     paired_t_test_kwargs: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -761,6 +761,8 @@ def aggregate_metrics(
     collections are paired positionally and must have equal lengths. A rectangular
     prediction matrix is interpreted as ``[patient][model]`` and paired with one
     target per patient. Collections should contain NumPy arrays.
+    ``case_metric_kwargs`` overrides shared metric arguments for each pair or
+    for each patient row in a prediction matrix.
 
     For prediction matrices, ``paired_t_test=True`` compares every pair of
     models across patients and every pair of patients across models using
@@ -828,6 +830,9 @@ def aggregate_metrics(
             ]
 
     kwargs_by_metric = {} if metric_kwargs is None else metric_kwargs
+    case_count = matrix_shape[0] if matrix_shape is not None else len(indexed_pairs)
+    if case_metric_kwargs is not None and len(case_metric_kwargs) != case_count:
+        raise ValueError(f"case_metric_kwargs must contain one mapping per case ({case_count})")
     pair_results: list[dict[str, Any]] = []
     values_by_metric: dict[str, list[float]] = {name: [] for name in metric_names}
     matrix_values: dict[str, NDArray[np.float64]] = {}
@@ -835,10 +840,13 @@ def aggregate_metrics(
         matrix_values = {
             name: np.empty(matrix_shape, dtype=np.float64) for name in metric_names
         }
-    for indices, prediction_item, target_item in indexed_pairs:
+    for pair_index, (indices, prediction_item, target_item) in enumerate(indexed_pairs):
+        case_index = indices.get("patient_index", pair_index)
         values: dict[str, float] = {}
         for name, metric in resolved_metrics:
             kwargs = dict(kwargs_by_metric.get(name, {}))
+            if case_metric_kwargs is not None:
+                kwargs.update(case_metric_kwargs[case_index].get(name, {}))
             value = float(metric(prediction_item, target_item, **kwargs))
             values[name] = value
             values_by_metric[name].append(value)

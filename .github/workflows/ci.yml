@@ -78,3 +78,19 @@ jobs:
 
       - name: Run tests
         run: python -m pytest
+
+  imaging:
+    name: Imaging backends
+    runs-on: ubuntu-latest
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install imaging and visualization backends
+        run: python -m pip install -e ".[imaging,visualization,dev]"
+      - name: Run the suite with real backends
+        run: python -m pytest

@@ -1,11 +1,15 @@
 import numpy as np
+import pytest
 
 from medimageflow.data import (
     GridPatchSampler,
+    MedicalImageDataset,
     PatchDataset,
     RandomPatchSampler,
     Sample,
+    create_dataloader,
 )
+from medimageflow.data.patch import extract_centered_patch
 from medimageflow.transforms import MinMaxNormalize, ZScoreNormalize
 
 
@@ -163,3 +167,112 @@ def test_none_patch_axis_preserves_the_complete_image_direction(tmp_path) -> Non
 
     assert item["image"].shape == (5, 10, 3)
     assert item["patch_center"][1] == 5
+
+
+@pytest.mark.parametrize("mode", ["constant", "reflect", "symmetric", "edge", "wrap", "mean"])
+@pytest.mark.parametrize("center", [(-4, 3), (3, 11), (0, 7), (0, 0), (3, 4)])
+def test_padding_matches_extension_of_original_image(mode, center):
+    array = np.arange(64).reshape(8, 8)
+    start = np.asarray(center) - 2
+    extension = np.pad(array, 10, mode=mode)
+    i, j = start + 10
+    expected = extension[i:i + 4, j:j + 4]
+    result = extract_centered_patch(array, center, (4, 4), spatial_dims=2,
+                                    channel_axis=None, padding_mode=mode)
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_explicit_mask_required_and_negative_index_reproducible(tmp_path):
+    path = tmp_path / "image.npy"
+    np.save(path, np.ones((8, 8)))
+    samples = [Sample({"image": path})]
+    sampler = RandomPatchSampler(4, seed=3, center_range=(1, 1))
+    ds = PatchDataset(samples, sampler, spatial_dims=2)
+    assert ds[-1]["image_index"] == 0
+    assert ds[-1]["id"] == "0"
+    assert ds[0]["image"].shape == (4, 4)
+    np.testing.assert_array_equal(ds[0]["patch_center"], ds[-1]["patch_center"])
+    for key in ("roi", "tumor"):
+        with pytest.raises(KeyError, match="Required center mask"):
+            PatchDataset(samples, sampler, spatial_dims=2, center_mask_key=key)[0]
+
+
+@pytest.mark.parametrize("key", ["patch_center", "patch_location", "image_index"])
+def test_patch_output_names_rejected_before_io(key):
+    ds = PatchDataset([Sample({key: "unused.npy"})], GridPatchSampler(2), spatial_dims=2)
+    with pytest.raises(ValueError, match="Reserved"):
+        ds[0]
+
+
+def test_loader_timing_is_isolated(tmp_path):
+    pytest.importorskip("torch")
+    path = tmp_path / "image.npy"
+    np.save(path, np.ones((4, 4)))
+    dataset = MedicalImageDataset([Sample({"image": path})])
+    timed = create_dataloader(dataset, timing=True, timing_reporter=lambda _: None)
+    plain = create_dataloader(dataset)
+    assert next(iter(timed))["__timing__"]["data_read"].item() > 0
+    assert "__timing__" not in next(iter(plain))
+    assert not dataset.timing
+
+
+def test_geometry_checks_real_nifti_units_and_roi_outside_patch_keys(tmp_path):
+    nib = pytest.importorskip("nibabel")
+    shape = (4, 4, 4)
+    ct = tmp_path / "ct.nii.gz"
+    roi = tmp_path / "roi.nii.gz"
+    affine = np.diag([2., 3., 4., 1.])
+    affine[:3, 3] = [4, 5, 6]
+    image = nib.Nifti1Image(np.ones(shape, np.float32), affine)
+    image.header.set_xyzt_units("mm")
+    nib.save(image, ct)
+    ds = PatchDataset([Sample({"ct": ct, "roi": roi})], RandomPatchSampler(2),
+                      spatial_dims=3, patch_keys=("ct",), validate_geometry=True)
+    affine[:3] /= 1000
+    mask = nib.Nifti1Image(np.ones(shape, np.uint8), affine)
+    mask.header.set_xyzt_units("meter")
+    nib.save(mask, roi)
+    assert ds[0]["ct"].shape == (2, 2, 2)
+    affine[0, 3] += 0.001
+    mask.set_sform(affine)
+    nib.save(mask, roi)
+    with pytest.raises(ValueError, match="Physical grid mismatch"):
+        ds[0]
+    mask.header.set_xyzt_units("unknown")
+    nib.save(mask, roi)
+    with pytest.raises(ValueError, match="unknown NIfTI spatial unit"):
+        ds[0]
+
+
+def test_geometry_converts_dicom_array_order_and_lps_to_ras(tmp_path, monkeypatch):
+    sitk = pytest.importorskip("SimpleITK")
+    nib = pytest.importorskip("nibabel")
+    array = np.arange(64, dtype=np.int16).reshape(4, 4, 4)
+    image = sitk.GetImageFromArray(array)
+    image.SetDirection((0., -1., 0., 1., 0., 0., 0., 0., 1.))
+    image.SetOrigin((10., 20., 30.))
+    image.SetSpacing((2., 3., 4.))
+    monkeypatch.setattr("medimageflow.data.readers.read_dicom_series", lambda _: image)
+    nifti_path = tmp_path / "aligned.nii.gz"
+    # Columns describe one step in Z, Y, X of the returned DICOM array.
+    affine = np.array([[0, 3, 0, -10], [0, 0, -2, -20], [4, 0, 0, 30], [0, 0, 0, 1.]])
+    nifti = nib.Nifti1Image(array, affine)
+    nifti.header.set_xyzt_units("mm")
+    nib.save(nifti, nifti_path)
+    ds = PatchDataset([Sample({"ct": tmp_path, "aligned": nifti_path})],
+                      GridPatchSampler(2), spatial_dims=3, validate_geometry=True)
+    item = ds[0]
+    np.testing.assert_array_equal(item["ct"], item["aligned"])
+    nifti.set_sform(affine[:, [2, 1, 0, 3]])
+    nib.save(nifti, nifti_path)
+    with pytest.raises(ValueError, match="Physical grid mismatch"):
+        ds[0]
+
+
+def test_geometry_check_rejects_array_without_spatial_metadata(tmp_path):
+    path = tmp_path / "image.npy"
+    np.save(path, np.ones((4, 4)))
+    ds = PatchDataset([Sample({"image": path})], GridPatchSampler(2),
+                      spatial_dims=2, validate_geometry=True)
+    with pytest.raises(ValueError, match="does not supply physical geometry"):
+        ds[0]

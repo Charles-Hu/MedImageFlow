@@ -42,9 +42,10 @@ def convert_dicom_to_nifti(
         series_uid: ``SeriesInstanceUID`` to select. It is required when more
             than one image series is present. Only supported by the native
             backend.
-        z_spacing: Use adjacent ``ImagePositionPatient`` values (recommended),
-            or use the DICOM ``SliceThickness`` value. Only supported by the
-            native backend.
+        z_spacing: Derive spacing from slice centers. For a single slice, use
+            SpacingBetweenSlices or, if absent, SliceThickness as a fallback.
+            Requesting "slice_thickness" additionally requires SliceThickness
+            to agree with the centers in multi-slice acquisitions.
         geometry_tolerance: Absolute tolerance for direction cosines and
             in-plane slice displacement, in patient-coordinate units.
         spacing_tolerance: Relative tolerance used to detect irregular slice
@@ -68,8 +69,8 @@ def convert_dicom_to_nifti(
         raise ValueError("backend must be 'native' or 'dcm2niix'")
     if z_spacing not in ("position", "slice_thickness"):
         raise ValueError("z_spacing must be 'position' or 'slice_thickness'")
-    if geometry_tolerance <= 0 or spacing_tolerance <= 0:
-        raise ValueError("geometry_tolerance and spacing_tolerance must be positive")
+    if any(not np.isfinite(v) or v <= 0 for v in (geometry_tolerance, spacing_tolerance)):
+        raise ValueError("geometry_tolerance and spacing_tolerance must be finite and positive")
 
     nib = require("nibabel", extra="imaging")
     directory = Path(directory)
@@ -172,12 +173,28 @@ def convert_dicom_to_nifti(
         "ImagePositionPatient",
     )
     for index, ds in enumerate(datasets):
+        if ds.get("Modality") == "RTDOSE" or ds.get("SOPClassUID") == pydicom.uid.RTDoseStorage:
+            raise ValueError("RT Dose requires dose-specific scaling and units")
+        image_type = ds.get("ImageType", ())
+        if isinstance(image_type, str):
+            image_type = [image_type]
+        if "MOSAIC" in (image_type or ()):
+            raise ValueError("Siemens mosaic DICOM is not supported by the native backend")
+        if "SIEMENS MR HEADER" in ds.private_creators(0x0019):
+            block = ds.private_block(0x0019, "SIEMENS MR HEADER")
+            if 0x0A in block and int(block[0x0A].value) > 1:
+                raise ValueError("Siemens mosaic DICOM is not supported by the native backend")
         missing = [tag for tag in required if not hasattr(ds, tag)]
         if missing:
             raise ValueError(f"DICOM instance {index} is missing required tags: {missing}")
-        if int(getattr(ds, "NumberOfFrames", 1)) != 1:
+        if (
+            int(getattr(ds, "NumberOfFrames", 1)) != 1
+            or "SharedFunctionalGroupsSequence" in ds
+            or "PerFrameFunctionalGroupsSequence" in ds
+        ):
             raise ValueError("Enhanced/multi-frame DICOM is not supported")
-        if int(getattr(ds, "SamplesPerPixel", 1)) != 1:
+        monochrome = ds.get("PhotometricInterpretation") in ("MONOCHROME1", "MONOCHROME2")
+        if int(ds.get("SamplesPerPixel", 1)) != 1 or not monochrome:
             raise ValueError("Colour or multi-sample DICOM is not supported")
 
     def unit_vector(values: Any, label: str) -> NDArray[np.float64]:
@@ -185,8 +202,8 @@ def convert_dicom_to_nifti(
         if vector.shape != (3,) or not np.all(np.isfinite(vector)):
             raise ValueError(f"Invalid {label}: expected three finite values")
         norm = float(np.linalg.norm(vector))
-        if norm <= geometry_tolerance:
-            raise ValueError(f"Invalid zero-length {label}")
+        if abs(norm - 1.0) > geometry_tolerance or norm == 0:
+            raise ValueError(f"Invalid {label}: direction cosines must have unit length")
         return cast(NDArray[np.float64], np.asarray(vector / norm, dtype=np.float64))
 
     first = datasets[0]
@@ -209,11 +226,9 @@ def convert_dicom_to_nifti(
     ):
         raise ValueError("PixelSpacing must contain two positive finite values")
 
-    reference_values = {
-        name: str(getattr(first, name))
-        for name in ("FrameOfReferenceUID", "Modality")
-        if hasattr(first, name)
-    }
+    for name in ("FrameOfReferenceUID", "Modality"):
+        if any(ds.get(name) != first.get(name) for ds in datasets):
+            raise ValueError(f"Inconsistent {name} within the selected series")
     seen_sop_uids: set[str] = set()
     for index, ds in enumerate(datasets):
         shape = (int(ds.Rows), int(ds.Columns))
@@ -242,9 +257,6 @@ def convert_dicom_to_nifti(
         if position.shape != (3,) or not np.all(np.isfinite(position)):
             raise ValueError(f"Invalid ImagePositionPatient at instance {index}")
         positions.append(position)
-        for name, expected in reference_values.items():
-            if str(getattr(ds, name, "")) != expected:
-                raise ValueError(f"Inconsistent {name} at instance {index}")
         sop_uid = getattr(ds, "SOPInstanceUID", None)
         if sop_uid is not None:
             if str(sop_uid) in seen_sop_uids:
@@ -276,28 +288,28 @@ def convert_dicom_to_nifti(
     else:
         position_spacing = None
 
+    def positive_spacing(ds: Any, tag: str) -> float:
+        value = float(ds.get(tag) or 0)
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f"{tag} must contain a positive finite spacing")
+        return value
+
     if z_spacing == "slice_thickness":
-        thicknesses = []
-        for index, ds in enumerate(datasets):
-            if not hasattr(ds, "SliceThickness"):
-                raise ValueError(f"SliceThickness is missing at instance {index}")
-            thicknesses.append(float(ds.SliceThickness))
-        if any(not np.isfinite(value) or value <= 0 for value in thicknesses):
-            raise ValueError("SliceThickness values must be positive and finite")
+        thicknesses = [positive_spacing(ds, "SliceThickness") for ds in datasets]
+        slice_spacing = thicknesses[0] if position_spacing is None else position_spacing
         if not np.allclose(
             thicknesses,
-            thicknesses[0],
+            slice_spacing,
             rtol=spacing_tolerance,
             atol=geometry_tolerance,
         ):
-            raise ValueError("Inconsistent SliceThickness values")
-        slice_spacing = thicknesses[0]
+            raise ValueError("SliceThickness is inconsistent with slice centers or other slices")
     elif position_spacing is not None:
         slice_spacing = position_spacing
-    elif hasattr(datasets[0], "SliceThickness") and float(datasets[0].SliceThickness) > 0:
-        slice_spacing = float(datasets[0].SliceThickness)
+    elif first.get("SpacingBetweenSlices") not in (None, ""):
+        slice_spacing = positive_spacing(first, "SpacingBetweenSlices")
     else:
-        raise ValueError("A single-slice series needs SliceThickness to define z spacing")
+        slice_spacing = positive_spacing(first, "SliceThickness")
 
     volume = np.empty((first_shape[1], first_shape[0], len(datasets)), dtype=np.float32)
     for index, ds in enumerate(datasets):
@@ -307,11 +319,21 @@ def convert_dicom_to_nifti(
                 f"Decoded pixel shape at instance {index} is {pixels.shape}, "
                 f"expected {first_shape}"
             )
-        slope = float(getattr(ds, "RescaleSlope", 1.0))
-        intercept = float(getattr(ds, "RescaleIntercept", 0.0))
-        if not np.isfinite(slope) or not np.isfinite(intercept):
-            raise ValueError(f"Invalid rescale parameters at instance {index}")
-        volume[:, :, index] = (pixels.astype(np.float32) * slope + intercept).T
+        if "ModalityLUTSequence" in ds:
+            if len(ds.ModalityLUTSequence) != 1 or "RescaleSlope" in ds or "RescaleIntercept" in ds:
+                raise ValueError(f"Invalid modality LUT at instance {index}")
+            # pydicom moved this API from pixel_data_handlers.util to pixels in version 3.
+            lut_api = getattr(pydicom, "pixels", None)
+            if lut_api is None:
+                lut_api = require("pydicom.pixel_data_handlers.util", extra="imaging")
+            pixels = lut_api.apply_modality_lut(pixels, ds)
+        elif "RescaleSlope" in ds or "RescaleIntercept" in ds:
+            slope = ds.get("RescaleSlope")
+            intercept = ds.get("RescaleIntercept")
+            if any(v in (None, "") or not np.isfinite(float(v)) for v in (slope, intercept)):
+                raise ValueError(f"Invalid rescale parameters at instance {index}")
+            pixels = pixels.astype(np.float64) * float(slope) + float(intercept)
+        volume[:, :, index] = pixels.T
 
     affine_lps = np.eye(4, dtype=np.float64)
     # Array axes are [DICOM column, DICOM row, slice].

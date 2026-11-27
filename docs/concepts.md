@@ -7,6 +7,7 @@ optional trainable `features`, an optional `id`, and optional `metadata`.
 MedImageFlow reads image paths only when a dataset item is requested.
 
 Reserved image names are `id`, `metadata`, `features`, and `__timing__`.
+`PatchDataset` also reserves `patch_center`, `patch_location`, and `image_index`.
 
 ## SampleSource
 
@@ -47,8 +48,9 @@ checked before built-in readers. Built-ins support:
 - `.nii` and `.nii.gz` through `NiftiReader`.
 - DICOM series directories through `DicomSeriesReader`.
 
-Readers return arrays only. Use `medimageflow.io` functions when affine or other
-spatial metadata matters.
+Use `medimageflow.io` to access arrays and spatial metadata directly.
+`PatchDataset(validate_geometry=True)` uses readers with geometry support to
+verify that selected images share a voxel grid before applying transforms.
 
 ## Sampler
 

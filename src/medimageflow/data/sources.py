@@ -71,6 +71,8 @@ class CSVSampleSource(MappingSampleSource):
                 identifier = record.get(id)
                 if identifier is None:
                     raise KeyError(f"CSV ID field {id!r} is missing")
+                if not identifier.strip():
+                    raise ValueError(f"CSV ID field {id!r} is blank")
                 if identifier in identifiers:
                     duplicates.add(identifier)
                 identifiers.add(identifier)

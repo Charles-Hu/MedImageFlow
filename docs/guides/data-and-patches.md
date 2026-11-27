@@ -25,7 +25,8 @@ sample = Sample.from_mapping(
 
 CSV paths are lazy: rows are converted to `Sample` objects when indexed.
 Relative image paths are resolved from the CSV file's directory unless
-`base_dir` is supplied.
+`base_dir` is supplied. Empty or whitespace-only path fields raise an error.
+When you select an ID column, every row must have a nonblank, unique ID.
 
 ```python
 from medimageflow.data import CSVSampleSource, DirectorySampleSource
@@ -85,7 +86,39 @@ dataset = PatchDataset(
 ```
 
 The returned item includes `patch_center`, `patch_location`, and `image_index`.
-Patch locations may be negative when padding is needed.
+These names are reserved in patch datasets. Patch locations may be negative
+when padding is needed.
+
+### Verify physical alignment
+
+Set `validate_geometry=True` on `PatchDataset` to compare source grids before
+image transforms. The check covers each selected image and the center mask,
+including a mask used only to choose centers. The reader must supply matching
+spatial shapes and voxel-to-RAS transforms in millimetres. Corresponding grid
+corners must agree within 0.001 mm. A singleton axis is checked using one
+voxel step so its spacing and orientation can still be compared.
+
+```python
+dataset = PatchDataset(
+    [sample],
+    sampler=RandomPatchSampler(32),
+    spatial_dims=3,
+    patch_keys=("ct", "label"),
+    validate_geometry=True,
+)
+```
+
+NIfTI inputs require a defined sform or qform, declared spatial units, and
+leading spatial axes. DICOM series are checked in SimpleITK's returned
+`(Z, Y, X)` array order. The check compares the grid reported by each reader.
+It raises an error for grids that require an axis permutation or resampling.
+For custom formats, implement the optional `GeometryReader.read_with_geometry`
+method to return the array and its 4-by-4 voxel-to-RAS-mm affine. The built-in
+`.npy` reader has no physical coordinates and raises an error in this mode.
+
+The default checks transformed array sizes during patch extraction. In either
+mode, a transform that crops, reorients, or creates image fields is responsible
+for maintaining their alignment.
 
 ## ROI center sampling
 
@@ -102,9 +135,9 @@ dataset = PatchDataset(
 )
 ```
 
-The ROI must be binary and match the spatial shape exactly. Set
-`center_mask_key=None` if a field named `roi` should not be used for center
-sampling.
+The ROI must be binary and match the spatial shape exactly. When you name a
+mask explicitly, every item must contain that field. Omitting the option uses
+a field named `roi` when available. Set `center_mask_key=None` to disable it.
 
 ## Channels and preserved axes
 
@@ -132,8 +165,9 @@ collation cannot stack them into a batch.
 
 ## Padding
 
-Out-of-bounds patches are padded with `numpy.pad`. Modes and constant values can
-be configured globally or by field.
+Out-of-bounds patches use the original image boundaries for `numpy.pad` modes
+such as `reflect` and `wrap`, even when the patch lies entirely outside the
+image. Modes and constant values can be configured globally or by field.
 
 ```python
 dataset = PatchDataset(

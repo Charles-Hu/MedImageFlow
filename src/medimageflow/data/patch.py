@@ -6,6 +6,7 @@ from collections.abc import Iterable, Sequence
 from collections.abc import Sequence as TypingSequence
 from dataclasses import dataclass
 from itertools import product
+from numbers import Integral
 from typing import Optional, Protocol, Union
 
 import numpy as np
@@ -32,10 +33,12 @@ def normalize_size(value: int | Sequence[int], spatial_dims: int, *, name: str) 
     Raises:
         ValueError: If the number of values is wrong or any value is not positive.
     """
-    result = (value,) * spatial_dims if isinstance(value, int) else tuple(value)
-    if len(result) != spatial_dims or any(item <= 0 for item in result):
+    result = (value,) * spatial_dims if isinstance(value, (int, np.integer)) else tuple(value)
+    if len(result) != spatial_dims or any(
+        not isinstance(item, Integral) or isinstance(item, bool) or item <= 0 for item in result
+    ):
         raise ValueError(f"{name} must contain {spatial_dims} positive integers, got {result}")
-    return result
+    return tuple(int(item) for item in result)
 
 
 def normalize_patch_spec(value: PatchSize, spatial_dims: int) -> tuple[int | None, ...]:
@@ -53,14 +56,17 @@ def normalize_patch_spec(value: PatchSize, spatial_dims: int) -> tuple[int | Non
     """
     result = (
         (value,) * spatial_dims
-        if value is None or isinstance(value, int)
+        if value is None or isinstance(value, (int, np.integer))
         else tuple(value)
     )
     if len(result) != spatial_dims:
         raise ValueError(f"patch_size must contain {spatial_dims} values, got {result}")
-    if any(item is not None and item <= 0 for item in result):
+    if any(
+        item is not None and (not isinstance(item, Integral) or isinstance(item, bool) or item <= 0)
+        for item in result
+    ):
         raise ValueError(f"patch_size values must be positive integers or None, got {result}")
-    return result
+    return tuple(int(item) if item is not None else None for item in result)
 
 
 def resolve_patch_size(value: PatchSize, shape: SpatialShape) -> SpatialShape:
@@ -115,6 +121,8 @@ def spatial_axes(
             f"Expected {spatial_dims}D spatial data with at most one channel axis; "
             f"received shape {array.shape}"
         )
+    if channel_axis is not None and not -array.ndim <= channel_axis < array.ndim:
+        raise ValueError(f"channel_axis {channel_axis} is out of bounds for shape {array.shape}")
     axis = 0 if channel_axis is None else channel_axis % array.ndim
     return tuple(index for index in range(array.ndim) if index != axis)
 
@@ -176,7 +184,7 @@ def normalize_center_range(
         raise ValueError(
             f"center_range must be one pair or {spatial_dims} (before, after) pairs"
         )
-    if any(number < 0 or number > 1 for pair in result for number in pair):
+    if any(not 0 <= number <= 1 for pair in result for number in pair):
         raise ValueError("center_range fractions must be between 0 and 1")
     return result
 
@@ -219,34 +227,44 @@ def extract_centered_patch(
         A patch with exactly ``patch_size`` spatial dimensions.
 
     Raises:
-        ValueError: If center dimensionality is wrong or a non-constant mode
-            would need to pad an axis with no source voxels.
+        ValueError: If the center or patch dimensions are invalid.
     """
     axes = spatial_axes(array, spatial_dims, channel_axis)
     shape = tuple(array.shape[axis] for axis in axes)
     if len(center) != spatial_dims:
         raise ValueError(f"center must contain {spatial_dims} coordinates")
-    location = patch_start(center, patch_size)
-    slices: list[slice] = [slice(None)] * array.ndim
+    size_per_axis = normalize_size(patch_size, spatial_dims, name="patch_size")
+    location = patch_start(center, size_per_axis)
+    source_slices = [slice(None)] * array.ndim
+    patch_slices = [slice(None)] * array.ndim
     pad_width: list[tuple[int, int]] = [(0, 0)] * array.ndim
-    for axis, start, size, bound in zip(axes, location, patch_size, shape):
+    for axis, start, size, bound in zip(axes, location, size_per_axis, shape):
         stop = start + size
-        slices[axis] = slice(max(start, 0), min(stop, bound))
-        pad_width[axis] = (max(0, -start), max(0, stop - bound))
-    cropped = array[tuple(slices)]
-    if any(cropped.shape[axis] == 0 for axis in axes) and padding_mode != "constant":
-        raise ValueError(
-            f"padding_mode={padding_mode!r} cannot pad a patch with no source voxels; "
-            "use constant padding or reduce center_range"
-        )
+        before, after = max(0, -start), max(0, stop - bound)
+        if padding_mode == "constant":
+            source_slices[axis] = slice(max(start, 0), max(stop, 0))
+            pad_width[axis] = (min(before, size), min(after, size))
+        elif before or after:
+            # Reflection, wrapping and statistical modes use the original extent.
+            pad_width[axis] = (before, after)
+            patch_slices[axis] = slice(start + before, stop + before)
+        else:
+            source_slices[axis] = slice(start, stop)
+    source = array[tuple(source_slices)]
+    if not any(before or after for before, after in pad_width):
+        return source.copy()
     if padding_mode == "constant":
-        return np.pad(
-            cropped,
-            pad_width,
-            mode="constant",
-            constant_values=padding_value,
-        )
-    return np.pad(cropped, pad_width, mode=padding_mode)
+        return np.pad(source, pad_width, mode="constant", constant_values=padding_value)
+    if padding_mode in {"edge", "reflect", "symmetric", "wrap"}:
+        # Extend index vectors instead of allocating another whole medical volume.
+        indices = []
+        for length, width, region in zip(source.shape, pad_width, patch_slices):
+            axis_indices = np.arange(length)
+            if width != (0, 0):
+                axis_indices = np.pad(axis_indices, width, mode=padding_mode)[region]
+            indices.append(axis_indices)
+        return source[np.ix_(*indices)]
+    return np.pad(source, pad_width, mode=padding_mode)[tuple(patch_slices)].copy()
 
 
 def extract_patch(
@@ -456,7 +474,11 @@ class GridPatchSampler:
         """
         del center_mask, seed_offset
         size = resolve_patch_size(self.patch_size, shape)
-        stride = normalize_size(self.stride or size, len(shape), name="stride")
+        stride = normalize_size(
+            size if self.stride is None else self.stride, len(shape), name="stride"
+        )
+        if count <= 0:
+            raise ValueError("count must be positive")
         if any(patch > image for patch, image in zip(size, shape)):
             raise ValueError(f"patch_size {size} exceeds image shape {shape}")
         per_axis: list[list[int]] = []

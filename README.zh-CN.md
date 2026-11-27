@@ -227,10 +227,12 @@ print(patch["patch_center"])
 ```python
 from medimageflow.metrics import dice, hd95
 
-dice_score = dice(prediction_label, target_label, label=1)
+prediction_roi = prediction_label == 1
+target_roi = target_label == 1
+dice_score = dice(prediction_roi, target_roi)
 surface_distance = hd95(
-    prediction_label,
-    target_label,
+    prediction_roi,
+    target_roi,
     voxelspacing=(1.0, 1.0, 2.5),
 )
 ```

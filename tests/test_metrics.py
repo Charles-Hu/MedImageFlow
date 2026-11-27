@@ -34,7 +34,7 @@ def test_ssim_and_psnr_wrap_skimage(monkeypatch: pytest.MonkeyPatch) -> None:
         return 0.75
 
     def peak_signal_noise_ratio(
-        target: np.ndarray, prediction: np.ndarray, data_range: float | None
+        target: np.ndarray, prediction: np.ndarray, *, data_range: float | None
     ) -> float:
         calls["psnr"] = (target, prediction, data_range)
         return 32.0
@@ -60,11 +60,11 @@ def test_ssim_averages_only_masked_similarity_map(monkeypatch: pytest.MonkeyPatc
     )
     monkeypatch.setattr(metrics, "require", lambda *args, **kwargs: fake)
     mask = np.zeros((8, 8), dtype=bool)
-    mask[0, :2] = True
+    mask[3, 3:5] = True
 
     result = metrics.ssim(np.zeros((8, 8)), np.zeros((8, 8)), data_range=1, mask=mask)
 
-    assert result == 0.5
+    assert result == 27.5
 
 
 def test_gradient_mae_uses_sobel_gradients(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -115,7 +115,7 @@ def test_ncc_rejects_invalid_windows(window: int) -> None:
         metrics.ncc(np.zeros((3, 3, 3)), np.zeros((3, 3, 3)), window=window)
 
 
-def _identity_deformation(size: int = 3) -> np.ndarray:
+def _identity_deformation(size: int = 4) -> np.ndarray:
     coordinates = np.linspace(-1.0, 1.0, size)
     depth, height, width = np.meshgrid(coordinates, coordinates, coordinates, indexing="ij")
     return np.stack((width, height, depth), axis=-1)[None, ...]
@@ -651,3 +651,76 @@ def test_aggregate_single_input_metrics_supports_custom_metrics() -> None:
 def test_aggregate_single_input_metrics_rejects_pair_metric() -> None:
     with pytest.raises(ValueError, match="unsupported single-input metrics"):
         metrics.aggregate_single_input_metrics(np.zeros((1, 3, 3, 2)), "mae")
+
+def test_real_psnr_and_gradient_preserve_intensity_units() -> None:
+    pytest.importorskip("skimage")
+    image = np.tile(100 * np.arange(9, dtype=np.int16), (9, 1))
+    assert metrics.gradient_mae(image, image.astype(float)) == 0.0
+    assert metrics.psnr(image + 1, image, data_range=100) == pytest.approx(40.0)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"win_size": 3}, {"gaussian_weights": True, "sigma": 1.0}, {"channel_axis": -1}]
+)
+def test_real_ssim_full_roi_preserves_backend_score(kwargs: dict[str, Any]) -> None:
+    pytest.importorskip("skimage")
+    shape = (17, 17, 3) if "channel_axis" in kwargs else (17, 17)
+    target = np.zeros(shape)
+    prediction = target.copy()
+    prediction[0] = 1
+    expected = metrics.ssim(prediction, target, data_range=1, **kwargs)
+    result = metrics.ssim(prediction, target, mask=np.ones(shape, bool), data_range=1, **kwargs)
+    assert result == pytest.approx(expected)
+    border = np.zeros(shape, bool)
+    border[0] = True
+    with pytest.raises(ValueError, match="valid SSIM window center"):
+        metrics.ssim(prediction, target, mask=border, data_range=1, **kwargs)
+
+
+def test_gcc_with_large_common_offset() -> None:
+    image = 1e9 + np.arange(8)
+    assert metrics.gcc(image, image) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("shape", [(1, 4, 2, 2), (1, 4, 5, 3, 3)])
+def test_ambiguous_component_axis_preserves_folds_after_moveaxis(shape: tuple[int, ...]) -> None:
+    last = np.zeros(shape)
+    last[..., 0] = -2 * np.arange(shape[-2])
+    first = np.moveaxis(last, -1, 1)
+    jacobian = metrics.negative_jacobian_percentage_from_displacement
+    with pytest.raises(ValueError, match="component_axis"):
+        jacobian(first)
+    assert jacobian(last, component_axis=-1) == jacobian(first, component_axis=1) == 100
+    assert metrics.deformation_smoothness(last, component_axis=-1) == (
+        metrics.deformation_smoothness(first, component_axis=1)
+    )
+
+
+@pytest.mark.parametrize(
+    "metric",
+    [
+        metrics.negative_jacobian_percentage_from_displacement,
+        metrics.negative_jacobian_percentage_from_grid,
+    ],
+)
+def test_undefined_jacobian_is_rejected(metric: Any) -> None:
+    with pytest.raises(ValueError, match="finite determinants"):
+        metric(np.full((1, 3, 4, 2), np.nan))
+    with pytest.raises(ValueError, match="nonempty"):
+        metric(np.zeros((1, 1, 4, 2)))
+
+
+def test_aggregate_metrics_uses_case_spacing_for_all_models() -> None:
+    pytest.importorskip("medpy.metric.binary")
+    label = np.zeros((3, 4), dtype=bool)
+    label[1, 0] = True
+    shifted = np.roll(label, 1, axis=1)
+    cases = [{"hd95": {"voxelspacing": (2, 1)}}, {"hd95": {"voxelspacing": (2, 5)}}]
+    result = metrics.aggregate_metrics(
+        [[shifted, label], [shifted, label]], [label, label], "hd95", case_metric_kwargs=cases
+    )
+    assert [item["metrics"]["hd95"] for item in result["pairs"]] == [1, 0, 5, 0]
+    result = metrics.aggregate_metrics([shifted, shifted], label, "hd95", case_metric_kwargs=cases)
+    assert result["mean"]["hd95"] == 3
+    with pytest.raises(ValueError, match="case_metric_kwargs"):
+        metrics.aggregate_metrics([shifted, shifted], label, "hd95", case_metric_kwargs=cases[:1])

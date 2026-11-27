@@ -15,6 +15,22 @@ from medimageflow.data import (
 )
 
 
+@pytest.mark.parametrize("value", ["", "   "])
+def test_blank_csv_paths_never_select_a_series_directory(tmp_path, value):
+    manifest = tmp_path / "cases.csv"
+    manifest.write_text(f"id,ct\ncase-b,{value}\n")
+    dataset = MedicalImageDataset.from_csv(manifest, paths={"ct": "ct"}, id="id")
+    with pytest.raises(ValueError, match="path field 'ct' is blank"):
+        dataset[0]
+
+
+def test_blank_csv_id_cannot_collide_with_explicit_id(tmp_path):
+    manifest = tmp_path / "cases.csv"
+    manifest.write_text("id,ct\n,first.npy\n0,second.npy\n")
+    with pytest.raises(ValueError, match="ID field 'id' is blank"):
+        CSVSampleSource(manifest, paths={"ct": "ct"}, id="id")
+
+
 def test_sample_from_mapping_selects_renames_and_resolves_fields(tmp_path: Path) -> None:
     """Verify the complete record-to-Sample mapping contract.
 

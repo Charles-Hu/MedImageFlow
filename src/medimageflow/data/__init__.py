@@ -13,6 +13,7 @@ from medimageflow.data.loader import TimedDataLoader, create_dataloader
 from medimageflow.data.patch import GridPatchSampler, RandomPatchSampler
 from medimageflow.data.readers import (
     DicomSeriesReader,
+    GeometryReader,
     ImageReader,
     NiftiReader,
     NumpyReader,
@@ -31,6 +32,7 @@ __all__ = [
     "FeatureTransform",
     "FieldSelection",
     "GridPatchSampler",
+    "GeometryReader",
     "MedicalImageDataset",
     "MappingSampleSource",
     "ImageReader",

@@ -21,7 +21,8 @@ python -m pip install -e ".[all,dev]"
 
 `Sample` stores paths, not arrays. Any field name can be used as long as it does
 not conflict with reserved names: `id`, `metadata`, `features`, and
-`__timing__`.
+`__timing__`. Patch datasets also reserve `patch_center`, `patch_location`, and
+`image_index`.
 
 ```python
 from medimageflow.data import Sample

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
+from itertools import product
 from numbers import Number
 from pathlib import Path
 from time import perf_counter
@@ -28,6 +30,10 @@ ArrayTransform = Callable[[NDArray[Any]], NDArray[Any]]
 FeatureTransform = Callable[[Any], Any]
 FieldSelection = Union[Sequence[str], Mapping[str, str]]
 TIMING_KEY = "__timing__"
+
+
+class _DefaultMask(Enum):
+    OPTIONAL_ROI = "roi"
 
 
 def _field_mapping(selection: FieldSelection | None) -> dict[str, str]:
@@ -104,6 +110,8 @@ class Sample:
             value = record[record_field]
             if not isinstance(value, (str, Path)):
                 raise TypeError(f"Record path field {record_field!r} must be str or Path")
+            if isinstance(value, str) and not value.strip():
+                raise ValueError(f"Record path field {record_field!r} is blank")
             path = Path(value)
             selected_paths[output_name] = root / path if root and not path.is_absolute() else path
 
@@ -111,6 +119,8 @@ class Sample:
         if id is not None:
             if id not in record:
                 raise KeyError(f"Record ID field {id!r} is missing")
+            if record[id] is None or not str(record[id]).strip():
+                raise ValueError(f"Record ID field {id!r} is blank")
             identifier = str(record[id])
         return cls(
             paths=selected_paths,
@@ -134,6 +144,8 @@ class SampleSource(Protocol):
 
 class MedicalImageDataset:
     """Whole-image dataset with shared and per-field processing hooks."""
+
+    _reserved_keys = frozenset({"id", "metadata", "features", TIMING_KEY})
 
     def __init__(
         self,
@@ -235,17 +247,21 @@ class MedicalImageDataset:
         values = dict(source.paths)
         if not values:
             raise ValueError("Sample must contain at least one image path")
-        reserved = {"id", "metadata", "features", TIMING_KEY}
-        conflicts = reserved.intersection(values)
+        conflicts = self._reserved_keys.intersection(values)
         if conflicts:
             raise ValueError(f"Reserved image names are not allowed: {sorted(conflicts)}")
+        if source.id is not None and not source.id.strip():
+            raise ValueError("Sample ID is blank")
         item: SampleDict = {
-            "id": source.id or str(index),
+            "id": str(index) if source.id is None else source.id,
             "metadata": dict(source.metadata),
             "features": dict(source.features),
         }
-        item.update({key: self.readers.read(value) for key, value in values.items()})
+        item.update(self._read_images(values))
         return item
+
+    def _read_images(self, paths: Mapping[str, str | Path]) -> SampleDict:
+        return {key: self.readers.read(path) for key, path in paths.items()}
 
     @staticmethod
     def _apply_field_transforms(
@@ -328,6 +344,13 @@ class MedicalImageDataset:
         Returns:
             The processed sample dictionary, optionally including timing data.
         """
+        if index < 0:
+            index += len(self)
+            if index < 0:
+                raise IndexError("Dataset index out of range")
+        return self._get_item(index)
+
+    def _get_item(self, index: int) -> SampleDict:
         started = perf_counter() if self.timing else 0.0
         item = self._load(index)
         read_time = perf_counter() - started if self.timing else 0.0
@@ -357,6 +380,9 @@ class PatchDataset(MedicalImageDataset):
     patch transform -> per-field patch transforms.
     """
 
+    _patch_output_keys = frozenset({"patch_center", "patch_location", "image_index"})
+    _reserved_keys = MedicalImageDataset._reserved_keys | _patch_output_keys
+
     def __init__(
         self,
         samples: Sequence[Sample] | SampleSource,
@@ -372,10 +398,11 @@ class PatchDataset(MedicalImageDataset):
         patch_field_transforms: Mapping[str, ArrayTransform] | None = None,
         patch_keys: Sequence[str] | None = None,
         reference_key: str | None = None,
-        center_mask_key: str | None = "roi",
+        center_mask_key: str | None | _DefaultMask = _DefaultMask.OPTIONAL_ROI,
         channel_axes: Mapping[str, int | None] | None = None,
         padding_mode: str | Mapping[str, str] = "constant",
         padding_value: float | Mapping[str, float] = 0,
+        validate_geometry: bool = False,
         timing: bool = False,
     ) -> None:
         """Initialize a synchronized multimodal patch dataset.
@@ -393,10 +420,12 @@ class PatchDataset(MedicalImageDataset):
             patch_field_transforms: Independent transforms applied to patches.
             patch_keys: Image names to crop. All arrays are used when omitted.
             reference_key: Image name used to determine the spatial shape.
-            center_mask_key: Binary mask used for ROI center sampling.
+            center_mask_key: Required binary center mask when named. By default
+                use "roi" when present. Set to None to disable mask sampling.
             channel_axes: Per-image channel-axis overrides.
             padding_mode: Global or per-image NumPy padding mode.
             padding_value: Global or per-image constant padding value.
+            validate_geometry: Check the input voxel-to-world grids before transforms.
             timing: Whether to collect per-sample stage timings.
 
         Raises:
@@ -418,11 +447,56 @@ class PatchDataset(MedicalImageDataset):
         self.channel_axes = dict(channel_axes or {})
         self.patch_transform = patch_transform
         self.patch_field_transforms = dict(patch_field_transforms or {})
+        if patch_keys is not None and (isinstance(patch_keys, str) or not patch_keys):
+            raise ValueError("patch_keys must be a nonempty sequence of field names")
         self.patch_keys = tuple(patch_keys) if patch_keys is not None else None
         self.reference_key = reference_key
-        self.center_mask_key = center_mask_key
+        self._require_mask = isinstance(center_mask_key, str)
+        self.center_mask_key = (
+            center_mask_key.value if isinstance(center_mask_key, _DefaultMask) else center_mask_key
+        )
+        self.validate_geometry = validate_geometry
         self.padding_mode = padding_mode
         self.padding_value = padding_value
+
+    def _read_images(self, paths: Mapping[str, str | Path]) -> SampleDict:
+        if not self.validate_geometry:
+            return super()._read_images(paths)
+        keys = set(paths if self.patch_keys is None else self.patch_keys)
+        if self.center_mask_key is not None and (
+            self._require_mask or self.center_mask_key in paths
+        ):
+            keys.add(self.center_mask_key)
+        missing = keys.difference(paths)
+        if missing:
+            raise ValueError(f"Cannot verify source geometry for absent fields: {sorted(missing)}")
+        images: SampleDict = {}
+        reference_key = None
+        reference_shape = None
+        reference_corners = None
+        for key, path in paths.items():
+            if key not in keys:
+                images[key] = self.readers.read(path)
+                continue
+            axis = self._axis_for(key)
+            array, affine = self.readers.read_with_geometry(
+                path, spatial_dims=self.spatial_dims, channel_axis=axis
+            )
+            shape = get_spatial_shape(array, self.spatial_dims, axis)
+            if any(size == 0 for size in shape):
+                raise ValueError(f"Field {key!r} has an empty spatial axis")
+            # Check physical extent as well as origin; a singleton axis still
+            # contributes its unit step to the spacing and orientation check.
+            corners = np.asarray(list(product(*[(0, max(1, size - 1)) for size in shape])))
+            world = corners @ affine[:3, :self.spatial_dims].T + affine[:3, 3]
+            if reference_corners is None:
+                reference_key, reference_shape, reference_corners = key, shape, world
+            elif shape != reference_shape or np.any(
+                np.linalg.norm(world - reference_corners, axis=1) > 1e-3
+            ):
+                raise ValueError(f"Physical grid mismatch between {reference_key!r} and {key!r}")
+            images[key] = array
+        return images
 
     def __len__(self) -> int:
         """Return the number of samples and therefore returned patches.
@@ -457,7 +531,7 @@ class PatchDataset(MedicalImageDataset):
         """
         return setting.get(key, default) if isinstance(setting, Mapping) else setting
 
-    def __getitem__(self, index: int) -> SampleDict:
+    def _get_item(self, index: int) -> SampleDict:
         """Load a sample and extract one synchronized multimodal patch.
 
         Args:
@@ -472,7 +546,10 @@ class PatchDataset(MedicalImageDataset):
             ValueError: If image shapes are not aligned or configuration is invalid.
             IndexError: If the sampler does not return a center.
         """
-        item = super().__getitem__(index)
+        item = super()._get_item(index)
+        conflicts = self._patch_output_keys.intersection(item)
+        if conflicts:
+            raise ValueError(f"Reserved patch output names are not allowed: {sorted(conflicts)}")
         timing = item.pop(TIMING_KEY, None)
         extraction_started = perf_counter() if timing is not None else 0.0
         available_keys = tuple(key for key, value in item.items() if isinstance(value, np.ndarray))
@@ -504,6 +581,8 @@ class PatchDataset(MedicalImageDataset):
                 )
 
         center_mask = None
+        if self._require_mask and self.center_mask_key not in item:
+            raise KeyError(f"Required center mask {self.center_mask_key!r} is missing")
         if self.center_mask_key is not None and self.center_mask_key in item:
             center_mask = np.asarray(item[self.center_mask_key])
         centers = self.sampler.centers(

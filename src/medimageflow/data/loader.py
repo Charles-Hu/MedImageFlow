@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
+from copy import copy
 from time import perf_counter
 from typing import Any
 
@@ -161,6 +162,8 @@ def create_dataloader(
     """
     torch_data = require("torch.utils.data", extra="torch")
     if hasattr(dataset, "enable_timing"):
+        # Each loader owns its timing setting while sharing source data and transforms.
+        dataset = copy(dataset)
         dataset.enable_timing(timing)
     loader = torch_data.DataLoader(dataset, **kwargs)
     return TimedDataLoader(loader, timing_reporter) if timing else loader

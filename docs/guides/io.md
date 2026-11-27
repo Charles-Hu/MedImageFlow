@@ -8,15 +8,17 @@ python -m pip install "medimageflow[imaging]"
 
 ## NIfTI
 
-`read_nifti` returns `(volume, affine)` and reads data as `float32` by default.
-`write_nifti` requires a 4-by-4 affine matrix and an output path ending in
-`.nii` or `.nii.gz`.
+`read_nifti` returns `(volume, affine)` by default, using `float32` for real
+images and `complex64` for complex images. Use `dtype=None` to retain the
+dtype of NiBabel's scaled voxel values, including unscaled integer label IDs.
+`return_header=True` also returns the header with spatial and temporal units,
+qform, sform and intent. Affine coordinates use the header's spatial unit.
 
 ```python
 from medimageflow.io import read_nifti, write_nifti
 
-volume, affine = read_nifti("data/scan.nii.gz")
-write_nifti(volume, affine, "outputs/scan-copy.nii.gz")
+volume, affine, header = read_nifti("data/scan.nii.gz", dtype=None, return_header=True)
+write_nifti(volume, affine, "outputs/scan-copy.nii.gz", header=header)
 ```
 
 ## DICOM series
@@ -57,9 +59,18 @@ nifti_image, ordered_datasets = convert_dicom_to_nifti(
 )
 ```
 
-The strict converter rejects missing or inconsistent geometry, irregular or
-duplicate slice positions, enhanced multi-frame DICOM, colour images, and
-in-plane slice displacement.
+For monochrome images, the native backend applies the DICOM modality LUT or
+rescale slope and intercept. It checks the series for a consistent reference
+frame and derives slice spacing from the measured center positions. For a
+single slice, it uses positive `SpacingBetweenSlices` when available, falling
+back to `SliceThickness`. Explicit `z_spacing="slice_thickness"` requires the
+nominal thickness to agree with the measured spacing in a multi-slice series.
+This matters for acquisitions with gaps or overlapping slices.
+
+The strict converter rejects identifiable Siemens mosaics, enhanced or
+multi-frame objects, RT Dose, palette and other colour images, and irregular,
+duplicated or shifted slice positions. RT Dose requires a dose-aware reader
+that interprets the dose grid scaling and units.
 
 Set `backend="dcm2niix"` to delegate conversion to an installed `dcm2niix`
 executable:

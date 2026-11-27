@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -26,7 +26,41 @@ def _extent(shape: tuple[int, int], spacing: Sequence[float] | None) -> Any:
     if spacing is None:
         return None
     height, width = shape
-    return (0.0, width * spacing[1], height * spacing[0], 0.0)
+    dy, dx = spacing
+    return (-0.5 * dx, (width - 0.5) * dx, (height - 0.5) * dy, -0.5 * dy)
+
+
+def _volume_geometry(
+    spacing: Sequence[float] | None,
+    affine: ArrayLike | None,
+) -> tuple[tuple[float, ...] | None, tuple[str, ...]]:
+    """Resolve axis lengths and names for native array planes in RAS world space."""
+    values = _spacing(spacing, 3)
+    if affine is None:
+        return values, tuple(f"Axis {axis}" for axis in range(3))
+    matrix = np.asarray(affine, dtype=np.float64)
+    if (
+        matrix.shape != (4, 4)
+        or not np.all(np.isfinite(matrix))
+        or not np.allclose(matrix[3], (0, 0, 0, 1))
+        or np.linalg.matrix_rank(matrix[:3, :3]) != 3
+    ):
+        raise ValueError("affine must be a finite, nonsingular 4-by-4 voxel-to-RAS affine")
+    directions = matrix[:3, :3]
+    lengths = np.linalg.norm(directions, axis=0)
+    if values is not None and not np.allclose(values, lengths):
+        raise ValueError("spacing must agree with the axis lengths of affine")
+    unit_axes = directions / lengths
+    if not np.allclose(unit_axes.T @ unit_axes, np.eye(3), atol=1e-5):
+        raise ValueError("displaying sheared voxel grids requires resampling first")
+    names = ("Sagittal", "Coronal", "Axial")
+    titles = []
+    for axis, direction in enumerate(unit_axes.T):
+        world_axis = int(np.argmax(np.abs(direction)))
+        off_axis = np.delete(direction, world_axis)
+        name = names[world_axis] if np.linalg.norm(off_axis) <= 1e-5 else "Oblique"
+        titles.append(f"{name} (axis {axis})")
+    return tuple(float(v) for v in lengths), tuple(titles)
 
 
 def _grid_shape(grid_shape: int | Sequence[int], ndim: int) -> tuple[int, ...]:
@@ -87,6 +121,8 @@ def visualization(
     image: ArrayLike,
     spacing: Sequence[float] | None = None,
     *,
+    spatial_dims: Literal[2, 3] | None = None,
+    affine: ArrayLike | None = None,
     figure_name: str | int | None = None,
     cmap: str = "gray",
     show: bool = True,
@@ -98,10 +134,14 @@ def visualization(
     images are supported for both 2D images and 3D volumes.
 
     Args:
+        spatial_dims: Specify 2 for a color image or 3 for a scalar volume when
+            a three-dimensional array has final size 3 or 4. A three-dimensional
+            affine or the length of spacing can also resolve the layout.
         image: ``(H, W)``, ``(H, W, 3/4)``, ``(D, H, W)``, or
             ``(D, H, W, 3/4)`` image data.
         spacing: Optional physical spacing for each spatial dimension. When
             omitted, axes use pixel/voxel coordinates.
+        affine: Optional 3D voxel-to-RAS affine. Supplies spacing and plane names.
         figure_name: Optional Matplotlib figure name or number. String values
             are also used as the interactive window title.
         cmap: Matplotlib colormap used for scalar images.
@@ -111,19 +151,30 @@ def visualization(
         The Matplotlib figure and a one-dimensional array of axes.
     """
     array = np.asarray(image)
-    is_color = array.ndim >= 3 and array.shape[-1] in (3, 4)
-    spatial_ndim = array.ndim - int(is_color)
-    if spatial_ndim not in (2, 3):
-        raise ValueError(
-            "image must be a 2D image or 3D volume, optionally with 3 or 4 "
-            f"channels last; got shape {array.shape}"
-        )
-
-    physical_spacing = _spacing(spacing, spatial_ndim)
+    if spatial_dims is not None:
+        spatial_ndim = int(spatial_dims)
+    elif affine is not None:
+        spatial_ndim = 3
+    elif array.ndim == 3 and array.shape[-1] in (3, 4):
+        if spacing is None:
+            raise ValueError("ambiguous RGB/volume shape: specify spatial_dims=2 or 3")
+        spatial_ndim = len(spacing)
+    else:
+        spatial_ndim = 3 if array.ndim == 4 else array.ndim
+    is_color = array.ndim == spatial_ndim + 1 and array.shape[-1] in (3, 4)
+    if spatial_ndim not in (2, 3) or (array.ndim != spatial_ndim and not is_color):
+        raise ValueError(f"invalid image shape {array.shape} for {spatial_ndim} spatial axes")
+    if spatial_ndim == 3:
+        physical_spacing, titles = _volume_geometry(spacing, affine)
+    else:
+        if affine is not None:
+            raise ValueError("affine is supported only for a 3D volume")
+        physical_spacing = _spacing(spacing, 2)
+        titles = ()
     plt = require("matplotlib.pyplot", extra="visualization")
 
     if spatial_ndim == 2:
-        figure, axis = plt.subplots(1, 1, num=figure_name)
+        figure, axis = plt.subplots(1, 1, num=figure_name, clear=True)
         kwargs = {} if is_color else {"cmap": cmap}
         axis.imshow(
             array,
@@ -132,12 +183,11 @@ def visualization(
         )
         axes = np.asarray([axis], dtype=object)
     else:
-        figure, raw_axes = plt.subplots(1, 3, num=figure_name, figsize=(15, 5))
+        figure, raw_axes = plt.subplots(1, 3, num=figure_name, figsize=(15, 5), clear=True)
         axes = np.asarray(raw_axes, dtype=object).reshape(-1)
         centers = tuple(size // 2 for size in array.shape[:3])
         slices = (array[centers[0]], array[:, centers[1]], array[:, :, centers[2]])
         dimensions = ((1, 2), (0, 2), (0, 1))
-        titles = ("Axial (axis 0)", "Coronal (axis 1)", "Sagittal (axis 2)")
         for axis, view, dims, title in zip(axes, slices, dimensions, titles):
             view_spacing = (
                 None
@@ -158,6 +208,7 @@ def mip_visualization(
     image: ArrayLike,
     spacing: Sequence[float] | None = None,
     *,
+    affine: ArrayLike | None = None,
     figure_name: str | int | None = None,
     cmap: str = "gray",
     show: bool = True,
@@ -172,6 +223,7 @@ def mip_visualization(
         image: ``(D, H, W)`` or ``(D, H, W, 3/4)`` image data.
         spacing: Optional physical spacing in ``(axis_0, axis_1, axis_2)``
             order. When omitted, axes use pixel/voxel coordinates.
+        affine: Optional 3D voxel-to-RAS affine. Supplies spacing and plane names.
         figure_name: Optional Matplotlib figure name or number. String values
             are also used as the interactive window title.
         cmap: Matplotlib colormap used for scalar images.
@@ -188,13 +240,12 @@ def mip_visualization(
             f"got shape {array.shape}"
         )
 
-    physical_spacing = _spacing(spacing, 3)
+    physical_spacing, titles = _volume_geometry(spacing, affine)
     plt = require("matplotlib.pyplot", extra="visualization")
-    figure, raw_axes = plt.subplots(1, 3, num=figure_name, figsize=(15, 5))
+    figure, raw_axes = plt.subplots(1, 3, num=figure_name, figsize=(15, 5), clear=True)
     axes = np.asarray(raw_axes, dtype=object).reshape(-1)
     projections = tuple(np.max(array, axis=axis) for axis in range(3))
     dimensions = ((1, 2), (0, 2), (0, 1))
-    titles = ("Axial MIP (axis 0)", "Coronal MIP (axis 1)", "Sagittal MIP (axis 2)")
 
     for axis, view, dims, title in zip(axes, projections, dimensions, titles):
         view_spacing = (
@@ -204,7 +255,7 @@ def mip_visualization(
         )
         kwargs = {} if is_color else {"cmap": cmap}
         axis.imshow(view, extent=_extent(view.shape[:2], view_spacing), **kwargs)
-        axis.set_title(title)
+        axis.set_title(f"{title} MIP")
 
     figure.tight_layout()
     if show:
@@ -217,8 +268,10 @@ def registration_field_visualization(
     spacing: Sequence[float] | None = None,
     *,
     component_axis: int = 0,
+    component_order: Literal["array", "xyz"] = "array",
     grid_shape: int | Sequence[int] = 20,
     slice_indices: Sequence[int] | None = None,
+    affine: ArrayLike | None = None,
     figure_name: str | int | None = None,
     color: str = "C0",
     linewidth: float = 1.0,
@@ -237,10 +290,13 @@ def registration_field_visualization(
         field: Component-first or component-last 2D/3D displacement field.
         spacing: Optional spacing for each spatial axis.
         component_axis: Axis containing the two or three displacement components.
+        component_order: "array" uses spatial array order (legacy). "xyz" uses
+            (x, y[, z]) on (H, W) or (D, H, W), matching the metrics module.
         grid_shape: Number of sample points along each spatial axis. An integer
             applies the same density to every axis.
         slice_indices: Optional slice indices for the three orthogonal planes,
             in spatial-axis order. By default, every plane uses its center.
+        affine: Optional 3D voxel-to-RAS affine. Supplies spacing and plane names.
         figure_name: Optional Matplotlib figure name or number.
         color: Grid line color.
         linewidth: Grid line width.
@@ -264,7 +320,20 @@ def registration_field_visualization(
             f"field must have {spatial_ndim} components, got {components_first.shape[0]}"
         )
 
-    physical_spacing = _spacing(spacing, spatial_ndim) or (1.0,) * spatial_ndim
+    if component_order == "xyz":
+        components_first = components_first[::-1]
+    elif component_order != "array":
+        raise ValueError("component_order must be 'array' or 'xyz'")
+    if not np.isfinite(components_first).all() or 0 in components_first.shape:
+        raise ValueError("displacement field must be nonempty and finite")
+    if spatial_ndim == 3:
+        field_spacing, titles = _volume_geometry(spacing, affine)
+    else:
+        if affine is not None:
+            raise ValueError("affine is supported only for a 3D field")
+        field_spacing = _spacing(spacing, 2)
+        titles = ()
+    physical_spacing = field_spacing or (1.0,) * spatial_ndim
     samples = _grid_shape(grid_shape, spatial_ndim)
     if spatial_ndim == 2 and slice_indices is not None:
         raise ValueError("slice_indices is only supported for 3D fields")
@@ -272,7 +341,7 @@ def registration_field_visualization(
     collections = require("matplotlib.collections", extra="visualization")
 
     if spatial_ndim == 2:
-        figure, axis = plt.subplots(1, 1, num=figure_name)
+        figure, axis = plt.subplots(1, 1, num=figure_name, clear=True)
         axes = np.asarray([axis], dtype=object)
         _plot_deformed_grid(
             components_first[0],
@@ -285,7 +354,7 @@ def registration_field_visualization(
             linewidth,
         )
     else:
-        figure, raw_axes = plt.subplots(1, 3, num=figure_name, figsize=(15, 5))
+        figure, raw_axes = plt.subplots(1, 3, num=figure_name, figsize=(15, 5), clear=True)
         axes = np.asarray(raw_axes, dtype=object).reshape(-1)
         spatial_shape = components_first.shape[1:]
         if slice_indices is None:
@@ -305,7 +374,6 @@ def registration_field_visualization(
                         f"{spatial_axis} with size {size}"
                     )
         dimensions = ((1, 2), (0, 2), (0, 1))
-        titles = ("Axial (axis 0)", "Coronal (axis 1)", "Sagittal (axis 2)")
         for normal, (axis, dims, title) in enumerate(zip(axes, dimensions, titles)):
             index = [slice(None)] * 4
             index[normal + 1] = positions[normal]
